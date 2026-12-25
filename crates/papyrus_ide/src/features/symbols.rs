@@ -1,5 +1,6 @@
 //! Document outline and workspace-wide symbol search.
 
+use papyrus_intern::Name;
 use papyrus_parser::TextRange;
 
 use crate::{
@@ -161,62 +162,66 @@ pub struct WorkspaceSymbol {
 
 /// Searches scripts and their declarations whose name fuzzily matches `query`.
 pub fn workspace_symbols(ws: &Workspace, query: &str, limit: usize) -> Vec<WorkspaceSymbol> {
-    let query = query.to_ascii_lowercase();
-    let mut scored: Vec<(u32, WorkspaceSymbol)> = Vec::new();
+    /// A match, without texts: most are dropped by `limit`.
+    struct Match {
+        score: u32,
+        name: Name,
+        kind: SymbolKind,
+        container: Option<Name>,
+        file: FileId,
+        range: TextRange,
+    }
+    let mut found: Vec<Match> = Vec::new();
     for (file, data) in ws.files().filter(|(_, f)| f.origin != crate::Origin::Outside) {
         let index = &data.index;
         if let (Some(name), Some(range)) = (index.name, index.name_range)
-            && let Some(score) = fuzzy_score(name.as_str(), &query)
+            && let Some(score) = fuzzy_score(name.as_str(), query)
         {
-            scored.push((
-                score,
-                WorkspaceSymbol {
-                    name: name.to_string(),
-                    kind: SymbolKind::Script,
-                    container: None,
-                    file,
-                    range,
-                },
-            ));
+            let kind = SymbolKind::Script;
+            found.push(Match { score, name, kind, container: None, file, range });
         }
-        for m in index.members.iter() {
-            if m.property.is_some() {
-                continue;
-            }
-            if let Some(score) = fuzzy_score(m.name.as_str(), &query) {
-                scored.push((
-                    score.saturating_add(1),
-                    WorkspaceSymbol {
-                        name: m.name.to_string(),
-                        kind: m.kind.into(),
-                        container: index.name.map(|n| n.to_string()),
-                        file,
-                        range: m.name_range,
-                    },
-                ));
+        for m in index.members.iter().filter(|m| m.property.is_none()) {
+            if let Some(score) = fuzzy_score(m.name.as_str(), query) {
+                found.push(Match {
+                    score: score.saturating_add(1),
+                    name: m.name,
+                    kind: m.kind.into(),
+                    container: index.name,
+                    file,
+                    range: m.name_range,
+                });
             }
         }
     }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
-    scored.into_iter().take(limit).map(|(_, s)| s).collect()
+    found.sort_by_key(|m| (m.score, m.name.as_str().len()));
+    (found.into_iter().take(limit))
+        .map(|m| WorkspaceSymbol {
+            name: m.name.to_string(),
+            kind: m.kind,
+            container: m.container.map(|n| n.to_string()),
+            file: m.file,
+            range: m.range,
+        })
+        .collect()
 }
 
-/// Scores `name` against a lowercase `query`: lower is better, `None` if the
-/// query is not a subsequence of the name.
+/// Scores `name` against `query`, ignoring ASCII case: lower is better, `None` if
+/// the query is not a subsequence of the name.
 fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(10);
     }
-    let lower = name.to_ascii_lowercase();
-    if lower == query {
+    if name.eq_ignore_ascii_case(query) {
         return Some(0);
     }
-    if lower.starts_with(query) {
+    let start = name.as_bytes().get(..query.len());
+    if start.is_some_and(|s| s.eq_ignore_ascii_case(query.as_bytes())) {
         return Some(2);
     }
-    if lower.contains(query) {
-        return Some(4);
+    // A subsequence first: most names are not, and what contains the query is.
+    let mut chars = name.chars();
+    if !query.chars().all(|q| chars.any(|c| c.eq_ignore_ascii_case(&q))) {
+        return None;
     }
-    let mut chars = lower.chars();
-    query.chars().all(|q| chars.any(|c| c == q)).then_some(8)
+    Some(if stdx::text::contains_ignore_case(name, query) { 4 } else { 8 })
 }

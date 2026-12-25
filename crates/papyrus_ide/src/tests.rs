@@ -1616,3 +1616,16 @@ fn corpus_has_no_semantic_diagnostics() {
         panic!("{} diagnostics in {checked} files: {by_code:?}\n{shown}", failures.len());
     }
 }
+
+#[test]
+fn workspace_symbols_rank_the_closest_names_first() {
+    let mut ws = Workspace::new();
+    let text = "ScriptName Actor\nFunction ActorValue()\nEndFunction\nFunction GetActor()\nEndFunction\nFunction AtCenterOr()\nEndFunction\nFunction Kill()\nEndFunction\n";
+    ws.set_disk_index(PathBuf::from("C:/Actor.psc"), index_text(text), Origin::Workspace);
+    let names = |query: &str, limit: usize| -> Vec<String> {
+        workspace_symbols(&ws, query, limit).into_iter().map(|s| s.name).collect()
+    };
+    assert_eq!(names("ACTOR", 9), ["Actor", "ActorValue", "GetActor", "AtCenterOr"]);
+    assert_eq!(names("actor", 2), ["Actor", "ActorValue"]);
+    assert_eq!(names("", 9).len(), 5);
+}
