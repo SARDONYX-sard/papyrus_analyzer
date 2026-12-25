@@ -13,12 +13,13 @@
 
 use papyrus_intern::Name;
 use papyrus_parser::{SyntaxKind, SyntaxNode, TextRange, TextSize};
+use rustc_hash::FxHashMap;
 use stdx::num::to_u32;
 
 use super::{def_location, navigation::NavTarget, with_sema};
 use crate::{
-    FileId, Workspace,
-    index::{Flags, Member, MemberKind, ScriptIndex},
+    FileId, Origin, Workspace,
+    index::{Flags, Member, MemberKind},
     sema::{Def, Sema},
 };
 
@@ -118,45 +119,35 @@ fn header_end(sema: &Sema<'_>, name: TextRange) -> Option<TextSize> {
 pub fn overridden(ws: &Workspace, file: FileId) -> Vec<Overridden> {
     let index = &ws.file(file).index;
     let Some(script) = index.name else { return Vec::new() };
-    let children: Vec<(FileId, &ScriptIndex)> = ws
-        .files_from(file)
-        .filter(|(f, data)| *f != file && extends(ws, &data.index, script))
-        .map(|(f, d)| (f, &*d.index))
-        .collect();
-    if children.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for m in index.members.iter().filter(|m| is_overridable(m)) {
-        let by: Vec<NavTarget> = children
-            .iter()
-            .filter_map(|(f, child)| {
-                let c = child.members.iter().find(|c| is_overridable(c) && c.name == m.name)?;
-                Some(NavTarget {
-                    file: super::navigation::NavFile::Script(*f),
-                    focus_range: c.name_range,
-                    full_range: c.full_range,
-                })
-            })
-            .collect();
-        if !by.is_empty() {
-            out.push(Overridden { name_range: m.name_range, by });
+    let overridable = || index.members.iter().filter(|m| is_overridable(m));
+    let mut by_name: FxHashMap<Name, Vec<NavTarget>> =
+        overridable().map(|m| (m.name, Vec::new())).collect();
+    let all = ws.file(file).origin == Origin::Outside;
+    for child in ws.extending(script) {
+        let data = ws.file(child);
+        if child == file || (data.origin == Origin::Outside && !all) {
+            continue;
+        }
+        let child = super::navigation::NavFile::Script(child);
+        for m in data.index.members.iter().filter(|m| is_overridable(m)) {
+            // The first one, when the child declares it twice.
+            if let Some(by) = by_name.get_mut(&m.name)
+                && by.last().is_none_or(|last| last.file != child)
+            {
+                by.push(NavTarget {
+                    file: child,
+                    focus_range: m.name_range,
+                    full_range: m.full_range,
+                });
+            }
         }
     }
-    out
-}
-
-/// Whether `index` extends `ancestor`, directly or not.
-fn extends(ws: &Workspace, index: &ScriptIndex, ancestor: Name) -> bool {
-    let mut next = index.extends;
-    for _ in 0..64 {
-        let Some(name) = next else { return false };
-        if name == ancestor {
-            return true;
-        }
-        next = ws.script(name).and_then(|f| ws.file(f).index.extends);
-    }
-    false
+    overridable()
+        .filter_map(|m| {
+            let by = by_name.get(&m.name).filter(|by| !by.is_empty())?.clone();
+            Some(Overridden { name_range: m.name_range, by })
+        })
+        .collect()
 }
 
 /// The comment after the signature in hovers, like the inlay hints:

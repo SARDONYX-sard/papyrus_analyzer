@@ -1658,3 +1658,40 @@ fn workspace_symbols_rank_the_closest_names_first() {
     assert_eq!(names("actor", 2), ["Actor", "ActorValue"]);
     assert_eq!(names("", 9).len(), 5);
 }
+
+#[test]
+fn extending_scripts_follow_the_changes() {
+    let mut ws = Workspace::new();
+    let set = |ws: &mut Workspace, file: &str, text: &str| {
+        ws.set_disk_index(PathBuf::from(file), index_text(text), Origin::Workspace)
+    };
+    let extending = |ws: &Workspace, name: &str| ws.extending(Name::new(name));
+    // The children before their parent.
+    let c = set(&mut ws, "C:/C.psc", "ScriptName C extends b\n");
+    let b = set(&mut ws, "C:/B.psc", "ScriptName B extends A\n");
+    let a = set(&mut ws, "C:/A.psc", "ScriptName A\n");
+    assert_eq!(extending(&ws, "A"), [c, b]);
+    assert_eq!(extending(&ws, "B"), [c]);
+    assert_eq!(extending(&ws, "C"), []);
+
+    // The second file declaring `B` extends something else: it is no parent of `C`.
+    let copy = set(&mut ws, "C:/old/B.psc", "ScriptName B extends Other\n");
+    assert_eq!(extending(&ws, "Other"), [copy]);
+
+    // An edit, seen by this copy only, and undone.
+    let original = ws.clone();
+    ws.set_open(PathBuf::from("C:/B.psc"), Arc::from("ScriptName B extends D\n"), 0);
+    assert_eq!(extending(&ws, "A"), []);
+    assert_eq!(extending(&ws, "D"), [c, b]);
+    assert_eq!(extending(&original, "A"), [c, b]);
+    ws.restore(b, &original);
+    assert_eq!(extending(&ws, "A"), [c, b]);
+    assert_eq!(extending(&ws, "D"), []);
+
+    // A cycle.
+    set(&mut ws, "C:/A.psc", "ScriptName A extends C\n");
+    assert_eq!(extending(&ws, "A"), [c, b, a]);
+
+    ws.remove(b);
+    assert_eq!(extending(&ws, "A"), []);
+}

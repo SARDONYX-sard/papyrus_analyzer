@@ -13,7 +13,7 @@ use std::{
 
 use papyrus_intern::{Name, Symbol};
 use papyrus_parser::{SyntaxError, SyntaxTree};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::num::{to_u8, to_u16, to_u32, to_usize};
 
 use crate::{LineIndex, ScriptIndex, flags::FlagTable};
@@ -157,6 +157,8 @@ pub struct Workspace {
     files: Vec<Option<Arc<FileData>>>,
     by_path: Arc<FxHashMap<String, FileId>>,
     by_script: Arc<FxHashMap<Symbol, Vec<FileId>>>,
+    /// The files extending each script, directly.
+    by_parent: Arc<FxHashMap<Symbol, Vec<FileId>>>,
     /// The flags files: the first for the scripts of no scope with its own, then
     /// those of the scopes.
     flag_tables: Vec<FlagTable>,
@@ -171,6 +173,7 @@ impl Default for Workspace {
             files: Vec::new(),
             by_path: Arc::default(),
             by_script: Arc::default(),
+            by_parent: Arc::default(),
             flag_tables: vec![FlagTable::default()],
             scopes: Vec::new(),
             test_dirs: Vec::new(),
@@ -202,6 +205,27 @@ fn dir_key(dir: &Path) -> String {
         k.push('/');
     }
     k
+}
+
+/// Moves `id` from the files of the script `old` to the ones of `new`.
+fn update(
+    files: &mut Arc<FxHashMap<Symbol, Vec<FileId>>>,
+    id: FileId,
+    old: Option<Name>,
+    new: Option<Name>,
+) {
+    let (old, new) = (old.map(Name::key), new.map(Name::key));
+    if old == new {
+        // Most edits: the table stays shared with the copies of the workspace.
+        return;
+    }
+    let files = Arc::make_mut(files);
+    if let Some(ids) = old.and_then(|old| files.get_mut(&old)) {
+        ids.retain(|&i| i != id);
+    }
+    if let Some(new) = new {
+        files.entry(new).or_default().push(id);
+    }
 }
 
 impl Workspace {
@@ -279,7 +303,7 @@ impl Workspace {
                 file.disk = None;
                 if file.open.is_none() {
                     let old = std::mem::replace(&mut file.index, Arc::new(index));
-                    self.reindex_script(id, old.name);
+                    self.reindex_script(id, &old);
                 }
                 id
             }
@@ -321,7 +345,7 @@ impl Workspace {
                 let Some(file) = self.file_mut(id) else { return id };
                 file.open = Some(doc);
                 let old = std::mem::replace(&mut file.index, Arc::new(index));
-                self.reindex_script(id, old.name);
+                self.reindex_script(id, &old);
                 id
             }
             None => self.insert(FileData {
@@ -347,7 +371,7 @@ impl Workspace {
                 file.open = None;
                 file.disk = None;
                 let old = std::mem::replace(&mut file.index, Arc::new(index));
-                self.reindex_script(id, old.name);
+                self.reindex_script(id, &old);
             }
             None => self.remove(id),
         }
@@ -356,7 +380,10 @@ impl Workspace {
     /// Undoes the changes of the file `id`, the only one changed since `self` was
     /// cloned from `original`: much cheaper than another clone.
     pub fn restore(&mut self, id: FileId, original: &Workspace) {
-        let script = |ws: &Workspace| ws.file(id).index.name.map(Name::key);
+        let script = |ws: &Workspace| {
+            let index = &ws.file(id).index;
+            (index.name.map(Name::key), index.extends.map(Name::key))
+        };
         let same_script = script(self) == script(original);
         let i = to_usize(id.0);
         match (self.files.get_mut(i), original.files.get(i)) {
@@ -369,11 +396,8 @@ impl Workspace {
     pub fn remove(&mut self, id: FileId) {
         let Some(file) = self.files.get_mut(to_usize(id.0)).and_then(Option::take) else { return };
         Arc::make_mut(&mut self.by_path).remove(&path_key(&file.path));
-        if let Some(name) = file.index.name
-            && let Some(ids) = Arc::make_mut(&mut self.by_script).get_mut(&name.key())
-        {
-            ids.retain(|&i| i != id);
-        }
+        update(&mut self.by_script, id, file.index.name, None);
+        update(&mut self.by_parent, id, file.index.extends, None);
     }
 
     /// Sets the projects of a multi-project workspace; empty for one project,
@@ -473,26 +497,42 @@ impl Workspace {
         (data.scope, data.visible_in) = self.scoping(&data.path);
         let id = FileId(to_u32(self.files.len()));
         Arc::make_mut(&mut self.by_path).insert(path_key(&data.path), id);
-        if let Some(name) = data.index.name {
-            Arc::make_mut(&mut self.by_script).entry(name.key()).or_default().push(id);
-        }
+        update(&mut self.by_script, id, None, data.index.name);
+        update(&mut self.by_parent, id, None, data.index.extends);
         self.files.push(Some(Arc::new(data)));
         id
     }
 
-    fn reindex_script(&mut self, id: FileId, old: Option<Name>) {
-        let new = self.file(id).index.name;
-        if old.map(|n| n.key()) == new.map(|n| n.key()) {
-            return;
+    /// After the change of the index `old` of the file `id`.
+    fn reindex_script(&mut self, id: FileId, old: &ScriptIndex) {
+        let (name, extends) = (self.file(id).index.name, self.file(id).index.extends);
+        update(&mut self.by_script, id, old.name, name);
+        update(&mut self.by_parent, id, old.extends, extends);
+    }
+
+    /// The files whose script extends `script`, directly or not, in the order of
+    /// [`Workspace::files`].
+    pub fn extending(&self, script: Name) -> Vec<FileId> {
+        let mut out = Vec::new();
+        // The scripts whose children are looked for, once each: `extends` may be a
+        // cycle.
+        let mut parents = vec![script.key()];
+        let mut seen: FxHashSet<Symbol> = parents.iter().copied().collect();
+        while let Some(parent) = parents.pop() {
+            for &id in self.by_parent.get(&parent).into_iter().flatten() {
+                out.push(id);
+                // Of the files declaring a script, the others are not the parent
+                // of any.
+                if let Some(name) = self.file(id).index.name
+                    && self.script(name) == Some(id)
+                    && seen.insert(name.key())
+                {
+                    parents.push(name.key());
+                }
+            }
         }
-        if let Some(old) = old
-            && let Some(ids) = Arc::make_mut(&mut self.by_script).get_mut(&old.key())
-        {
-            ids.retain(|&i| i != id);
-        }
-        if let Some(new) = new {
-            Arc::make_mut(&mut self.by_script).entry(new.key()).or_default().push(id);
-        }
+        out.sort_unstable();
+        out
     }
 
     /// The file declaring script `name`.
