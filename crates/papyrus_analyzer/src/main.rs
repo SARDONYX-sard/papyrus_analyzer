@@ -17,6 +17,7 @@ mod handlers;
 mod lint;
 mod project;
 mod run;
+mod script_cache;
 mod server;
 
 use lsp_types::{

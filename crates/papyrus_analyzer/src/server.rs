@@ -7,13 +7,20 @@
 //!
 //! # Restart
 //!
-//! An editor extension cannot restart itself once activated, so the server
-//! implements the custom `papyrus/restart` request: it drops every cached index,
-//! re-reads the settings sent with the request, re-indexes the workspace and
-//! republishes diagnostics, while keeping the documents currently open in the
-//! editor (the client does not send them again).
+//! The restart command of the editor starts a new process, which also recovers
+//! from a crash or a hang. The custom `papyrus/restart` request reloads the
+//! workspace within the process: it drops every index, re-reads the settings
+//! sent with the request, re-indexes the workspace and republishes diagnostics,
+//! while keeping the documents currently open in the editor (the client does not
+//! send them again).
+//!
+//! # Panics
+//!
+//! A panic on one script must not take the others down: requests, and the work
+//! on each script ([`guarded`]), catch it and log it.
 
 use std::{
+    borrow::Cow,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,6 +42,7 @@ use serde_json::Value;
 use crate::{
     config::{CliOptions, Config},
     conv::{self, Lines},
+    script_cache::{self, MIN_SCRIPTS, ScriptCache, Stamp},
 };
 
 /// Messages from the indexing thread.
@@ -313,11 +321,7 @@ impl Server {
         let start = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| self.dispatch(&method, params)))
             .unwrap_or_else(|panic| {
-                let msg = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown panic");
+                let msg = panic_message(&*panic);
                 log::error!("request `{method}` panicked: {msg}");
                 Err((ErrorCode::InternalError, format!("internal error: {msg}")))
             });
@@ -897,8 +901,10 @@ impl Server {
     }
 
     fn file_diagnostics(&self, file: FileId) -> Option<Vec<lsp_types::Diagnostic>> {
-        let lints = self.lint_config(&self.ws.file(file).path);
-        file_diagnostics(&self.ws, file, self.config.semantic_diagnostics, &lints)
+        let path = &self.ws.file(file).path;
+        let lints = self.lint_config(path);
+        guarded(path, || file_diagnostics(&self.ws, file, self.config.semantic_diagnostics, &lints))
+            .flatten()
     }
 
     /// The directories of compiled and decompiled scripts: never sources.
@@ -1014,7 +1020,10 @@ impl Server {
                                 needles.iter().any(|n| lower.contains(n.as_str()))
                             });
                         let diagnostics = if mentions {
-                            file_diagnostics(&ws, file, semantic, lints.for_path(&path))
+                            guarded(&path, || {
+                                file_diagnostics(&ws, file, semantic, lints.for_path(&path))
+                            })
+                            .flatten()
                         } else {
                             None
                         };
@@ -1117,6 +1126,19 @@ fn check_pool() -> rayon::ThreadPool {
         .expect("cannot create the check threads")
 }
 
+/// Runs `f`, the work on the script `path`; `None` if it panics.
+fn guarded<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(f))
+        .map_err(|panic| log::error!("{}: panicked: {}", path.display(), panic_message(&*panic)))
+        .ok()
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    (panic.downcast_ref::<String>().map(String::as_str))
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic")
+}
+
 fn progress_token(generation: u64) -> NumberOrString {
     NumberOrString::String(format!("papyrus/indexing/{generation}"))
 }
@@ -1185,7 +1207,8 @@ fn apply_changes(text: &mut String, changes: Vec<lsp_types::TextDocumentContentC
 }
 
 /// Finds and indexes every script below `dirs`, in parallel; flags files are
-/// looked for below `flag_dirs` too.
+/// looked for below `flag_dirs` too. The scripts of large directories come from
+/// their [`script_cache`], except those that changed.
 fn index_workspace(
     generation: u64,
     dirs: &[(PathBuf, Origin)],
@@ -1194,50 +1217,116 @@ fn index_workspace(
     tx: &Sender<IndexEvent>,
 ) {
     let start = Instant::now();
-    let mut paths = Vec::new();
     let mut flag_files = Vec::new();
+    // A folder of no project holds the projects too: the first origin wins.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut found: Vec<Vec<(PathBuf, Origin)>> = Vec::new();
     for (dir, origin) in dirs {
         // The flags files of what is of no project are not for the projects.
         let mut none = Vec::new();
         let flags = if *origin == Origin::Outside { &mut none } else { &mut flag_files };
+        let mut paths = Vec::new();
         collect_scripts(dir, *origin, skipped, &mut paths, flags);
+        paths.retain(|(path, _)| seen.insert(path.clone()));
+        found.push(paths);
     }
     for dir in flag_dirs.iter().filter(|f| !dirs.iter().any(|(d, _)| f.starts_with(d))) {
         collect_scripts(dir, Origin::Workspace, skipped, &mut Vec::new(), &mut flag_files);
     }
-    // A folder of no project holds the projects too: the first origin wins.
-    let mut seen = rustc_hash::FxHashSet::default();
-    paths.retain(|(path, _): &(PathBuf, Origin)| seen.insert(path.clone()));
-    let total = paths.len();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-    let chunk = total.div_ceil(threads).max(1);
+    let total = found.iter().map(Vec::len).sum();
     let done = std::sync::atomic::AtomicUsize::new(0);
+    let on_file = || {
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_multiple_of(500) {
+            let _ = tx.send(IndexEvent::Progress { generation, done: n, total });
+        }
+    };
 
-    let files: Vec<(PathBuf, ScriptIndex, Origin)> = std::thread::scope(|s| {
-        let handles: Vec<_> = paths
-            .chunks(chunk)
-            .map(|chunk| {
-                let done = &done;
-                s.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (path, origin) in chunk {
-                        if let Some(text) = papyrus_ide::read_file(path) {
-                            out.push((path.clone(), papyrus_ide::index_text(&text), *origin));
-                        }
-                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        if n.is_multiple_of(500) {
-                            let _ = tx.send(IndexEvent::Progress { generation, done: n, total });
-                        }
-                    }
-                    out
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    });
+    // By directory: its cache file, if it has one, and the cache as loaded.
+    let caches: Vec<Option<(PathBuf, ScriptCache)>> = dirs
+        .iter()
+        .zip(&found)
+        .map(|((dir, _), paths)| {
+            let file = script_cache::file_of(dir).filter(|_| paths.len() >= MIN_SCRIPTS)?;
+            let cache = ScriptCache::load(&file);
+            Some((file, cache))
+        })
+        .collect();
+    let mut files = Vec::with_capacity(total);
+    let mut to_save = Vec::new();
+    for (paths, cache) in found.iter().zip(&caches) {
+        let cache = cache.as_ref();
+        let scripts = read_scripts(paths, cache.map(|(_, c)| c), on_file);
+        let mut entries: Vec<script_cache::Entry<'_>> = Vec::new();
+        for ((path, origin), script) in paths.iter().zip(scripts) {
+            let Some(ReadScript { index, stamp, text }) = script else { continue };
+            files.push((path.clone(), index, *origin));
+            if let Some(stamp) = stamp {
+                entries.push((path.as_path(), stamp, text));
+            }
+        }
+        // Read from the disk: new or changed scripts.
+        let read = entries.iter().filter(|e| matches!(e.2, Cow::Owned(_))).count();
+        if let Some((file, _)) = cache
+            && read > 0
+        {
+            to_save.push((file, entries));
+        }
+    }
 
     let elapsed_ms = start.elapsed().as_millis();
     let _ = tx.send(IndexEvent::Done { generation, files, flag_files, elapsed_ms });
+
+    // The editor does not wait for this.
+    if to_save.is_empty() {
+        return;
+    }
+    for (file, entries) in to_save {
+        if let Err(err) = script_cache::save(file, &entries) {
+            log::warn!("cannot write the cache {}: {err}", file.display());
+        }
+    }
+    script_cache::prune();
+}
+
+/// A script read by [`read_scripts`].
+struct ReadScript<'a> {
+    index: ScriptIndex,
+    /// Set for the scripts of a cache.
+    stamp: Option<Stamp>,
+    /// Borrowed from the cache, or owned when read from the disk.
+    text: Cow<'a, str>,
+}
+
+/// Reads and indexes `paths` in parallel, in order; `None` for the unreadable
+/// ones. `on_file` is called after each.
+fn read_scripts<'a>(
+    paths: &[(PathBuf, Origin)],
+    cache: Option<&'a ScriptCache>,
+    on_file: impl Fn() + Sync,
+) -> Vec<Option<ReadScript<'a>>> {
+    use rayon::prelude::*;
+    let read = |path: &Path| {
+        // Before the text: a change in between is seen the next time.
+        let stamp = cache.and_then(|_| Stamp::of(path));
+        let cached = cache.zip(stamp).and_then(|(c, stamp)| c.get(path, stamp));
+        let text = match cached {
+            Some(text) => Cow::Borrowed(text),
+            None => Cow::Owned(papyrus_ide::read_file(path)?),
+        };
+        let index = guarded(path, || papyrus_ide::index_text(&text))?;
+        // Without a cache, the text is not needed anymore.
+        let text = if cache.is_some() { text } else { Cow::default() };
+        Some(ReadScript { index, stamp, text })
+    };
+    paths
+        .par_iter()
+        .map(|(path, _)| {
+            let script = read(path);
+            on_file();
+            script
+        })
+        .collect()
 }
 
 fn collect_scripts(
