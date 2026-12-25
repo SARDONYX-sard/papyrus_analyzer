@@ -54,8 +54,8 @@ export interface CompileCommands {
 
 /**
  * `papyrus/restart`: the server drops its indexes, applies `settings`,
- * re-indexes the workspace and republishes diagnostics. Implemented on the
- * server side because an activated extension cannot restart itself.
+ * re-indexes the workspace and republishes diagnostics, in the same process.
+ * The restart command starts a new process instead, see `restartServer`.
  */
 export const RestartRequest = new RequestType<{ settings?: unknown }, ServerStatus, void>("papyrus/restart");
 

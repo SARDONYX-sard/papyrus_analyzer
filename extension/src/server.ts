@@ -3,19 +3,37 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { LanguageClient, type LanguageClientOptions, type ServerOptions, State } from "vscode-languageclient/node";
 
-import { RestartRequest, StatusChangedNotification } from "./protocol";
+import { StatusChangedNotification } from "./protocol";
 import { provideRenameEdits } from "./renameFocus";
 import { serverArgs, serverPath, settings } from "./settings";
-import { log, state } from "./state";
-import { refreshStatus, showStopped, updateStatus } from "./statusBar";
+import { log, runningClient, state } from "./state";
+import { refreshStatus, showStopped } from "./statusBar";
+
+/** What belongs to the current client: disposed with it. */
+let clientDisposables: vscode.Disposable[] = [];
+
+/** The last start, stop or restart: they run one after the other. */
+let queue: Promise<void> = Promise.resolve();
+
+function enqueue(action: () => Promise<void>): Promise<void> {
+  queue = queue.then(action).catch((error) => {
+    log(`Papyrus language server: ${String(error)}`);
+  });
+  return queue;
+}
 
 /** Starts the language server and connects the client to it. */
-export async function startServer(context: vscode.ExtensionContext): Promise<void> {
+export function startServer(context: vscode.ExtensionContext): Promise<void> {
+  return enqueue(() => launch(context));
+}
+
+async function launch(context: vscode.ExtensionContext): Promise<void> {
   const command = serverPath(context);
   if (!fs.existsSync(command)) {
     void vscode.window.showErrorMessage(
       `Papyrus language server not found: ${command}. Build it with \`cargo build --release\` or set \`papyrus.server.path\`.`,
     );
+    showStopped();
     return;
   }
 
@@ -24,6 +42,7 @@ export async function startServer(context: vscode.ExtensionContext): Promise<voi
     run: { command, args },
     debug: { command, args, options: { env: { ...process.env, RUST_LOG: "debug" } } },
   };
+  const watcher = vscode.workspace.createFileSystemWatcher("**/{*.psc,*.flg,papyrus.toml,papyrus.local.toml}");
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: "file", language: "papyrus" },
@@ -31,10 +50,11 @@ export async function startServer(context: vscode.ExtensionContext): Promise<voi
       { scheme: "file", pattern: "**/papyrus.toml" },
       { scheme: "file", pattern: "**/papyrus.local.toml" },
     ],
-    initializationOptions: settings(),
+    // Read at each start: the client starts a crashed server again by itself.
+    initializationOptions: () => settings(),
     outputChannel: state.output,
     synchronize: {
-      fileEvents: vscode.workspace.createFileSystemWatcher("**/{*.psc,*.flg,papyrus.toml,papyrus.local.toml}"),
+      fileEvents: watcher,
     },
     // A rename of a script renames its file: keep the focus in the editor.
     middleware: { provideRenameEdits },
@@ -42,7 +62,8 @@ export async function startServer(context: vscode.ExtensionContext): Promise<voi
 
   const client = new LanguageClient("papyrus", "Papyrus Analyzer", serverOptions, clientOptions);
   state.client = client;
-  context.subscriptions.push(
+  clientDisposables.push(
+    watcher,
     client.onDidChangeState((e) => {
       if (e.newState === State.Running) {
         void refreshStatus();
@@ -69,31 +90,52 @@ export async function startServer(context: vscode.ExtensionContext): Promise<voi
   }
 }
 
-/** Stops the server, when the extension is deactivated. */
-export async function stopServer(): Promise<void> {
-  await state.client?.stop();
+/**
+ * Stops the server and forgets its client, in any state: running, crashed, not
+ * started, or hanging (the client kills a process that does not exit).
+ */
+async function disposeClient(): Promise<void> {
+  const client = state.client;
   state.client = undefined;
+  const disposables = clientDisposables;
+  clientDisposables = [];
+  try {
+    if (client?.state === State.Starting) {
+      // A client cannot be stopped while it starts.
+      await client.start().catch(() => undefined);
+    }
+    await client?.dispose();
+  } catch (error) {
+    // Crashed, or killed for not answering: stopped all the same.
+    log(`The Papyrus language server did not stop normally: ${String(error)}`);
+  }
+  for (const disposable of disposables) {
+    disposable.dispose();
+  }
+}
+
+/** `papyrus.stopServer`, also when the extension is deactivated. */
+export function stopServer(): Promise<void> {
+  return enqueue(async () => {
+    await disposeClient();
+    showStopped(true);
+  });
 }
 
 /**
- * `papyrus.restartServer`: soft restart with `papyrus/restart`, or a new
- * process when the old one died.
+ * `papyrus.restartServer`: a new process, whatever happened to the old one
+ * (crashed, hanging, stopped by the user).
  */
-export async function restartServer(): Promise<void> {
-  const client = state.client;
-  if (!client) {
-    void vscode.window.showErrorMessage("The Papyrus language server is not running.");
-    return;
-  }
-  if (!client.isRunning()) {
-    await client.start();
-    return;
-  }
-  try {
-    updateStatus(await client.sendRequest(RestartRequest, { settings: settings() }));
-    void vscode.window.setStatusBarMessage("Papyrus language server restarted", 3000);
-  } catch (error) {
-    log(`papyrus/restart failed: ${String(error)}`);
-    void vscode.window.showErrorMessage("Failed to restart the Papyrus language server.");
-  }
+export function restartServer(): Promise<void> {
+  return enqueue(async () => {
+    const context = state.context;
+    if (!context) {
+      return;
+    }
+    await disposeClient();
+    await launch(context);
+    if (runningClient()) {
+      void vscode.window.setStatusBarMessage("Papyrus language server restarted", 3000);
+    }
+  });
 }

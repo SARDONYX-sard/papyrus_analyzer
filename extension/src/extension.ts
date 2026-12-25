@@ -27,6 +27,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.commands.registerCommand("papyrus.restartServer", restartServer),
+    vscode.commands.registerCommand("papyrus.stopServer", stopServer),
     vscode.commands.registerCommand("papyrus.showStatus", showStatus),
     vscode.commands.registerCommand("papyrus.showReferences", showReferences),
     vscode.commands.registerCommand("papyrus.showSyntaxTree", showSyntaxTree),

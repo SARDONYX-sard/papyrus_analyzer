@@ -130,6 +130,12 @@
         "icon": "$(debug-restart)"
       },
       {
+        "command": "papyrus.stopServer",
+        "title": "Stop Language Server",
+        "category": "Papyrus",
+        "icon": "$(debug-stop)"
+      },
+      {
         "command": "papyrus.showStatus",
         "title": "Show Language Server Status",
         "category": "Papyrus"
@@ -532,6 +538,10 @@
           "command": "papyrus.restartServer",
           "when": "view == papyrus.explorer && viewItem == papyrusServer",
           "group": "inline"
+        },
+        {
+          "command": "papyrus.stopServer",
+          "when": "view == papyrus.explorer && viewItem == papyrusServer"
         },
         {
           "command": "papyrus.explorer.expandFolder",

@@ -58,15 +58,20 @@ export async function refreshStatus(): Promise<void> {
   }
 }
 
-/** Shows that the server process stopped. */
-export function showStopped(): void {
-  const tooltip = "The Papyrus language server stopped. Run `Papyrus: Restart Language Server`.";
-  statusItem.text = "$(error) Papyrus";
-  statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+/** Shows that the server process stopped: by itself, or `byUser`. */
+export function showStopped(byUser = false): void {
+  const tooltip = `The Papyrus language server ${byUser ? "is stopped" : "stopped unexpectedly"}. Click to start it.`;
+  statusItem.text = byUser ? "$(debug-stop) Papyrus" : "$(error) Papyrus";
+  statusItem.backgroundColor = byUser ? undefined : new vscode.ThemeColor("statusBarItem.errorBackground");
   statusItem.color = undefined;
   statusItem.tooltip = tooltip;
   statusItem.show();
-  setServer({ label: "Papyrus: stopped", icon: "error", color: "testing.iconFailed", tooltip });
+  setServer({
+    label: "Papyrus: stopped",
+    icon: byUser ? "debug-stop" : "error",
+    color: byUser ? undefined : "testing.iconFailed",
+    tooltip,
+  });
 }
 
 /** Gives the explorer the new status. */
