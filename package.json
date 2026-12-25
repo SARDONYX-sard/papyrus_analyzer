@@ -136,6 +136,11 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "papyrus.clearCache",
+        "title": "Clear Cache and Restart Language Server",
+        "category": "Papyrus"
+      },
+      {
         "command": "papyrus.showStatus",
         "title": "Show Language Server Status",
         "category": "Papyrus"
@@ -541,6 +546,10 @@
         },
         {
           "command": "papyrus.stopServer",
+          "when": "view == papyrus.explorer && viewItem == papyrusServer"
+        },
+        {
+          "command": "papyrus.clearCache",
           "when": "view == papyrus.explorer && viewItem == papyrusServer"
         },
         {

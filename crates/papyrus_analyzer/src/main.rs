@@ -4,6 +4,7 @@
 //! controlled with the `RUST_LOG` environment variable (default: `info`).
 
 mod builtin;
+mod cache;
 mod compile;
 mod config;
 mod conv;
@@ -49,6 +50,7 @@ fn main() -> anyhow::Result<()> {
     }
     // Subcommands first: their own `--help`.
     let command: Option<fn(&[String]) -> i32> = match args.first().map(String::as_str) {
+        Some("cache") => Some(cache::run),
         Some("compile") => Some(compile::run),
         Some("debug") => Some(debug::run),
         Some("decompile") => Some(decompile::run),

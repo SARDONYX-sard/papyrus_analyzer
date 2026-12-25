@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { LanguageClient, type LanguageClientOptions, type ServerOptions, State } from "vscode-languageclient/node";
 
@@ -137,5 +139,29 @@ export function restartServer(): Promise<void> {
     if (runningClient()) {
       void vscode.window.setStatusBarMessage("Papyrus language server restarted", 3000);
     }
+  });
+}
+
+/**
+ * `papyrus.clearCache`: deletes the cache of the server and starts it again,
+ * which reads every script anew.
+ */
+export function clearCache(): Promise<void> {
+  return enqueue(async () => {
+    const context = state.context;
+    if (!context) {
+      return;
+    }
+    // Stopped first: it could be writing the cache.
+    await disposeClient();
+    try {
+      const { stdout } = await promisify(execFile)(serverPath(context), ["cache", "clean"]);
+      log(stdout.trim());
+      void vscode.window.showInformationMessage(`Papyrus: ${stdout.trim()}`);
+    } catch (error) {
+      log(`Cannot clear the cache: ${String(error)}`);
+      void vscode.window.showErrorMessage("Failed to clear the Papyrus cache. See the output for details.");
+    }
+    await launch(context);
   });
 }

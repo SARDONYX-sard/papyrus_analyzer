@@ -165,7 +165,7 @@ pub(crate) fn file_of(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Where the user keeps caches, by platform.
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {
         var("LOCALAPPDATA")
@@ -177,19 +177,45 @@ fn cache_dir() -> Option<PathBuf> {
     Some(base?.join("papyrus_analyzer").join("scripts"))
 }
 
+/// The files of the cache directory `dir`: only ours, whatever else is there.
+fn cache_files(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    let entries = std::fs::read_dir(dir).ok().into_iter().flatten().flatten();
+    entries.filter(|e| e.path().extension().is_some_and(|e| e == "bin" || e == "tmp"))
+}
+
 /// Deletes the caches of directories not indexed for [`MAX_AGE`].
 pub(crate) fn prune() {
-    let Some(entries) = cache_dir().and_then(|d| std::fs::read_dir(d).ok()) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ours = path.extension().is_some_and(|e| e == "bin" || e == "tmp");
-        let old = (entry.metadata().and_then(|m| m.modified()).ok())
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > MAX_AGE);
-        if ours && old {
-            let _ = std::fs::remove_file(path);
+    let Some(dir) = cache_dir() else { return };
+    for entry in cache_files(&dir) {
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        if modified.and_then(|m| m.elapsed().ok()).is_some_and(|age| age > MAX_AGE) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// What [`clean`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Cleaned {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Deletes every cache of the cache directory `dir`.
+pub(crate) fn clean(dir: &Path) -> Cleaned {
+    let mut out = Cleaned::default();
+    for entry in cache_files(dir) {
+        let len = entry.metadata().map_or(0, |m| m.len());
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {
+                out.files += 1;
+                out.bytes += len;
+            }
+            Err(e) => out.errors.push(format!("{}: {e}", entry.path().display())),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -236,6 +262,18 @@ mod tests {
         assert_eq!(cache.get(&a, Stamp::of(&a).unwrap()), None, "the size changed");
         let later = Stamp { modified: sa.modified + Duration::from_nanos(100), ..sa };
         assert_eq!(cache.get(&a, later), None, "the time changed");
+    }
+
+    #[test]
+    fn cleans_only_the_caches() {
+        let dir = TempDir::new("clean");
+        for name in ["a.bin", "b.1.tmp", "notes.txt"] {
+            std::fs::write(dir.0.join(name), "1234").unwrap();
+        }
+        let cleaned = clean(&dir.0);
+        assert_eq!((cleaned.files, cleaned.bytes, cleaned.errors.len()), (2, 8, 0));
+        assert!(dir.0.join("notes.txt").exists());
+        assert_eq!(clean(&dir.0.join("missing")).files, 0);
     }
 
     #[test]

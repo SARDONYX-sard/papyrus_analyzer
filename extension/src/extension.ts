@@ -5,7 +5,7 @@ import { compileTask, type PapyrusTaskDefinition } from "./compile/task";
 import { registerDecompiler } from "./decompile";
 import { createManifest } from "./manifest";
 import { registerExplorerView } from "./explorerView";
-import { restartServer, startServer, stopServer } from "./server";
+import { clearCache, restartServer, startServer, stopServer } from "./server";
 import { serverPath } from "./settings";
 import { state } from "./state";
 import { createStatusBar } from "./statusBar";
@@ -28,6 +28,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand("papyrus.restartServer", restartServer),
     vscode.commands.registerCommand("papyrus.stopServer", stopServer),
+    vscode.commands.registerCommand("papyrus.clearCache", clearCache),
     vscode.commands.registerCommand("papyrus.showStatus", showStatus),
     vscode.commands.registerCommand("papyrus.showReferences", showReferences),
     vscode.commands.registerCommand("papyrus.showSyntaxTree", showSyntaxTree),

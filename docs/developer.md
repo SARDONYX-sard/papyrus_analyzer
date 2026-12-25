@@ -32,7 +32,7 @@ flowchart LR
 
 The VS Code extension lives in `extension/`; `schemas/papyrus.schema.json` is the schema of `papyrus.toml`.
 
-The server keeps the texts of directories with 500 scripts or more in one file (`script_cache.rs`), since opening thousands of files is far slower than parsing them. It is in `%LOCALAPPDATA%\papyrus_analyzer\scripts` (Linux: `~/.cache`, macOS: `~/Library/Caches`) and safe to delete.
+The server keeps the texts of directories with 500 scripts or more in one file (`script_cache.rs`), since opening thousands of files is far slower than parsing them. It is in `%LOCALAPPDATA%\papyrus_analyzer\scripts` (Linux: `~/.cache`, macOS: `~/Library/Caches`) and safe to delete: `papyrus_analyzer cache clean`, or `Papyrus: Clear Cache and Restart Language Server` in VS Code.
 
 ## Contributing
 

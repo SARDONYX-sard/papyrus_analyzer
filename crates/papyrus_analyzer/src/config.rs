@@ -65,6 +65,7 @@ COMMANDS:
     lint         check scripts for problems, and fix them
     test         run the `; #[test]` functions of the scripts
     run          run a function in the Papyrus VM, natives mocked
+    cache        delete the cache of the language server
     debug        debug adapter (DAP, stdio) running tests and functions in the VM
     help         print this help, or the help of a command
 
