@@ -151,12 +151,12 @@ struct ScopeKeys {
 /// see every script.
 const MAX_SCOPES: usize = 64;
 
-/// All known files. Cheap to clone: indexes and trees are shared.
+/// All known files. Cheap to clone: what does not change is shared.
 #[derive(Clone, Debug)]
 pub struct Workspace {
-    files: Vec<Option<FileData>>,
-    by_path: FxHashMap<String, FileId>,
-    by_script: FxHashMap<Symbol, Vec<FileId>>,
+    files: Vec<Option<Arc<FileData>>>,
+    by_path: Arc<FxHashMap<String, FileId>>,
+    by_script: Arc<FxHashMap<Symbol, Vec<FileId>>>,
     /// The flags files: the first for the scripts of no scope with its own, then
     /// those of the scopes.
     flag_tables: Vec<FlagTable>,
@@ -169,8 +169,8 @@ impl Default for Workspace {
     fn default() -> Workspace {
         Workspace {
             files: Vec::new(),
-            by_path: FxHashMap::default(),
-            by_script: FxHashMap::default(),
+            by_path: Arc::default(),
+            by_script: Arc::default(),
             flag_tables: vec![FlagTable::default()],
             scopes: Vec::new(),
             test_dirs: Vec::new(),
@@ -229,12 +229,12 @@ impl Workspace {
             visible_in: 0,
             disk: None,
         });
-        self.files.get(to_usize(id.0)).and_then(Option::as_ref).unwrap_or(&REMOVED)
+        self.files.get(to_usize(id.0)).and_then(Option::as_deref).unwrap_or(&REMOVED)
     }
 
     /// `None` if the file was removed.
     fn file_mut(&mut self, id: FileId) -> Option<&mut FileData> {
-        self.files.get_mut(to_usize(id.0))?.as_mut()
+        self.files.get_mut(to_usize(id.0))?.as_mut().map(Arc::make_mut)
     }
 
     /// Iterates over all files.
@@ -242,7 +242,7 @@ impl Workspace {
         self.files
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| f.as_ref().map(|f| (FileId(to_u32(i)), f)))
+            .filter_map(|(i, f)| f.as_deref().map(|f| (FileId(to_u32(i)), f)))
     }
 
     /// Iterates over the files opened in the editor.
@@ -353,12 +353,24 @@ impl Workspace {
         }
     }
 
+    /// Undoes the changes of the file `id`, the only one changed since `self` was
+    /// cloned from `original`: much cheaper than another clone.
+    pub fn restore(&mut self, id: FileId, original: &Workspace) {
+        let script = |ws: &Workspace| ws.file(id).index.name.map(Name::key);
+        let same_script = script(self) == script(original);
+        let i = to_usize(id.0);
+        match (self.files.get_mut(i), original.files.get(i)) {
+            (Some(file), Some(old)) if old.is_some() && same_script => file.clone_from(old),
+            _ => self.clone_from(original),
+        }
+    }
+
     /// Forgets a file.
     pub fn remove(&mut self, id: FileId) {
         let Some(file) = self.files.get_mut(to_usize(id.0)).and_then(Option::take) else { return };
-        self.by_path.remove(&path_key(&file.path));
+        Arc::make_mut(&mut self.by_path).remove(&path_key(&file.path));
         if let Some(name) = file.index.name
-            && let Some(ids) = self.by_script.get_mut(&name.key())
+            && let Some(ids) = Arc::make_mut(&mut self.by_script).get_mut(&name.key())
         {
             ids.retain(|&i| i != id);
         }
@@ -383,7 +395,10 @@ impl Workspace {
         let scopings: Vec<_> =
             self.files.iter().map(|f| f.as_ref().map(|f| self.scoping(&f.path))).collect();
         for (file, scoping) in self.files.iter_mut().zip(scopings) {
-            if let (Some(file), Some(scoping)) = (file, scoping) {
+            if let (Some(file), Some(scoping)) = (file, scoping)
+                && (file.scope, file.visible_in) != scoping
+            {
+                let file = Arc::make_mut(file);
                 (file.scope, file.visible_in) = scoping;
             }
         }
@@ -457,11 +472,11 @@ impl Workspace {
     fn insert(&mut self, mut data: FileData) -> FileId {
         (data.scope, data.visible_in) = self.scoping(&data.path);
         let id = FileId(to_u32(self.files.len()));
-        self.by_path.insert(path_key(&data.path), id);
+        Arc::make_mut(&mut self.by_path).insert(path_key(&data.path), id);
         if let Some(name) = data.index.name {
-            self.by_script.entry(name.key()).or_default().push(id);
+            Arc::make_mut(&mut self.by_script).entry(name.key()).or_default().push(id);
         }
-        self.files.push(Some(data));
+        self.files.push(Some(Arc::new(data)));
         id
     }
 
@@ -471,12 +486,12 @@ impl Workspace {
             return;
         }
         if let Some(old) = old
-            && let Some(ids) = self.by_script.get_mut(&old.key())
+            && let Some(ids) = Arc::make_mut(&mut self.by_script).get_mut(&old.key())
         {
             ids.retain(|&i| i != id);
         }
         if let Some(new) = new {
-            self.by_script.entry(new.key()).or_default().push(id);
+            Arc::make_mut(&mut self.by_script).entry(new.key()).or_default().push(id);
         }
     }
 

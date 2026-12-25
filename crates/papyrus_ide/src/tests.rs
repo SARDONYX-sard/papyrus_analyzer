@@ -1618,6 +1618,35 @@ fn corpus_has_no_semantic_diagnostics() {
 }
 
 #[test]
+fn restored_files_are_as_in_the_original() {
+    let mut original = Workspace::new();
+    let add = |ws: &mut Workspace, path: &str, text: &str| {
+        ws.set_disk_index(PathBuf::from(path), index_text(text), Origin::Workspace)
+    };
+    let a = add(&mut original, "C:/a/A.psc", "ScriptName A\n");
+    let b = add(&mut original, "C:/b/A.psc", "ScriptName A\n");
+    let mut ws = original.clone();
+
+    // Open files win; the original does not change.
+    ws.set_open(PathBuf::from("C:/b/A.psc"), Arc::from("ScriptName A\nInt x\n"), 0);
+    assert_eq!(ws.script(Name::new("A")), Some(b));
+    assert_eq!(original.script(Name::new("A")), Some(a));
+    ws.restore(b, &original);
+    assert_eq!(ws.script(Name::new("A")), Some(a));
+    assert!(ws.file(b).index.members.is_empty());
+
+    // Another script name, and a file the original does not have.
+    ws.set_open(PathBuf::from("C:/a/A.psc"), Arc::from("ScriptName Other\n"), 0);
+    assert_eq!(ws.script(Name::new("A")), Some(b));
+    ws.restore(a, &original);
+    assert_eq!(ws.scripts_named(Name::new("A")), [a, b]);
+    assert_eq!(ws.script(Name::new("Other")), None);
+    let new = ws.set_open(PathBuf::from("C:/c/New.psc"), Arc::from("ScriptName New\n"), 0);
+    ws.restore(new, &original);
+    assert_eq!((ws.len(), ws.script(Name::new("New"))), (2, None));
+}
+
+#[test]
 fn workspace_symbols_rank_the_closest_names_first() {
     let mut ws = Workspace::new();
     let text = "ScriptName Actor\nFunction ActorValue()\nEndFunction\nFunction GetActor()\nEndFunction\nFunction AtCenterOr()\nEndFunction\nFunction Kill()\nEndFunction\n";
