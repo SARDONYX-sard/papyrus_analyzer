@@ -165,7 +165,10 @@ pub fn parse(text: &str) -> Parse<'_> {
 /// the node itself, so that node ranges start at their first significant
 /// token. Trailing trivia ends up in the innermost node open at that point.
 fn build_tree(tokens: &[(SyntaxKind, u32)], events: Vec<Event>) -> SyntaxTree {
-    let mut builder = TreeBuilder::default();
+    // Each token is one element, and so is each node: an `Open` and a `Close`.
+    let advances = tokens.iter().filter(|(kind, _)| !kind.is_trivia()).count();
+    let nodes = events.len().saturating_sub(advances) / 2;
+    let mut builder = TreeBuilder::with_capacity(tokens.len() + nodes);
     let mut next = 0usize;
     let mut depth = 0usize;
 

@@ -65,6 +65,11 @@ pub(crate) struct TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// A builder of a tree of `len` elements.
+    pub(crate) fn with_capacity(len: usize) -> TreeBuilder {
+        TreeBuilder { elems: Vec::with_capacity(len), ..TreeBuilder::default() }
+    }
+
     pub(crate) fn start_node(&mut self, kind: SyntaxKind) {
         let idx = self.elems.len() as u32;
         let parent = self.stack.last().copied().unwrap_or(NO_PARENT);

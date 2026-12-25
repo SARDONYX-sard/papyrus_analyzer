@@ -509,7 +509,7 @@ pub(crate) fn collect(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 fn collect_ext(dir: &std::path::Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.path());
+    entries.sort_by_cached_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();

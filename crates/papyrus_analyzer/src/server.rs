@@ -1218,16 +1218,19 @@ fn index_workspace(
 ) {
     let start = Instant::now();
     let mut flag_files = Vec::new();
-    // A folder of no project holds the projects too: the first origin wins.
-    let mut seen = rustc_hash::FxHashSet::default();
     let mut found: Vec<Vec<(PathBuf, Origin)>> = Vec::new();
-    for (dir, origin) in dirs {
+    for (i, (dir, origin)) in dirs.iter().enumerate() {
         // The flags files of what is of no project are not for the projects.
         let mut none = Vec::new();
         let flags = if *origin == Origin::Outside { &mut none } else { &mut flag_files };
         let mut paths = Vec::new();
         collect_scripts(dir, *origin, skipped, &mut paths, flags);
-        paths.retain(|(path, _)| seen.insert(path.clone()));
+        // A folder of no project holds the projects too: the first origin wins.
+        let inside: Vec<&PathBuf> =
+            dirs.iter().take(i).map(|(d, _)| d).filter(|d| d.starts_with(dir)).collect();
+        if !inside.is_empty() {
+            paths.retain(|(path, _)| !inside.iter().any(|d| path.starts_with(d)));
+        }
         found.push(paths);
     }
     for dir in flag_dirs.iter().filter(|f| !dirs.iter().any(|(d, _)| f.starts_with(d))) {
@@ -1340,7 +1343,7 @@ fn collect_scripts(
     // Sorted: among scripts declared twice, the first indexed wins, which
     // must not depend on the order of the file system.
     let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.path());
+    entries.sort_by_cached_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
         let Ok(ty) = entry.file_type() else { continue };

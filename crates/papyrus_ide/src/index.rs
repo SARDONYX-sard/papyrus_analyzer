@@ -328,28 +328,22 @@ impl ScriptIndex {
 
         index.imports = imports.into_boxed_slice();
         index.members = members.into_boxed_slice();
-        let mut words: Vec<Symbol> = file
-            .syntax()
-            .descendant_tokens()
-            .filter_map(|t| {
-                let text = match t.kind() {
-                    SyntaxKind::IDENT => t.text(),
-                    k if k.is_keyword() => t.text(),
-                    // Strings name states: `GoToState("Busy")`.
-                    SyntaxKind::STRING => {
-                        let inner = t.text().trim_matches('"');
-                        let word = !inner.is_empty()
-                            && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                        word.then_some(inner)?
-                    }
-                    _ => return None,
-                };
-                Some(Name::new(text).key())
-            })
-            .collect();
-        words.sort_unstable();
-        words.dedup();
-        index.words = words.into_boxed_slice();
+        let words = file.syntax().descendant_tokens().filter_map(|t| {
+            let text = match t.kind() {
+                SyntaxKind::IDENT => t.text(),
+                k if k.is_keyword() => t.text(),
+                // Strings name states: `GoToState("Busy")`.
+                SyntaxKind::STRING => {
+                    let inner = t.text().trim_matches('"');
+                    let word = !inner.is_empty()
+                        && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                    word.then_some(inner)?
+                }
+                _ => return None,
+            };
+            Some(Symbol::intern_folded(text))
+        });
+        index.words = sorted_set(words);
         index
     }
 
@@ -383,6 +377,21 @@ impl ScriptIndex {
         }
         fallback
     }
+}
+
+/// The distinct symbols of `words`, sorted. They are collected in a buffer of
+/// the thread: most are duplicates, and only the result is allocated.
+fn sorted_set(words: impl Iterator<Item = Symbol>) -> Box<[Symbol]> {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<Symbol>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        buffer.clear();
+        buffer.extend(words);
+        buffer.sort_unstable();
+        buffer.dedup();
+        Box::from(buffer.as_slice())
+    })
 }
 
 fn collect_item(
@@ -560,7 +569,6 @@ pub fn doc_ranges(node: SyntaxNode<'_>) -> Vec<TextRange> {
     let Some(first) = node.first_token() else { return out };
 
     // Leading comments.
-    let mut leading = Vec::new();
     let mut newlines = 0;
     let mut cur = first.prev_token();
     while let Some(tok) = cur {
@@ -578,13 +586,13 @@ pub fn doc_ranges(node: SyntaxNode<'_>) -> Vec<TextRange> {
                     break;
                 }
                 newlines = 0;
-                leading.push(tok.text_range());
+                out.push(tok.text_range());
             }
             _ => break,
         }
         cur = tok.prev_token();
     }
-    leading.reverse();
+    out.reverse();
 
     // `{ doc }` after the header line, or at the end of it: the summary, first.
     let mut cur = Some(first);
@@ -593,8 +601,7 @@ pub fn doc_ranges(node: SyntaxNode<'_>) -> Vec<TextRange> {
             break;
         }
         if tok.kind() == SyntaxKind::DOC_COMMENT {
-            out.push(tok.text_range());
-            out.extend(leading);
+            out.insert(0, tok.text_range());
             return out;
         }
         cur = tok.next_token();
@@ -604,14 +611,13 @@ pub fn doc_ranges(node: SyntaxNode<'_>) -> Vec<TextRange> {
         match tok.kind() {
             SyntaxKind::WHITESPACE => {}
             SyntaxKind::DOC_COMMENT => {
-                out.push(tok.text_range());
+                out.insert(0, tok.text_range());
                 break;
             }
             _ => break,
         }
         cur = tok.next_token();
     }
-    out.extend(leading);
     out
 }
 

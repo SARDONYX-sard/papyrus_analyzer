@@ -20,8 +20,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rustc_hash::FxHashMap;
-
 /// Directories with fewer scripts are read fast enough.
 pub(crate) const MIN_SCRIPTS: usize = 500;
 
@@ -30,6 +28,9 @@ const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// Starts the file; the number changes with the format.
 const MAGIC: &[u8; 8] = b"PSCTEXT1";
+
+/// The numbers before the path and the text of an entry: five `u64`.
+const ENTRY_HEADER: usize = 40;
 
 /// What tells that a file changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,12 +53,19 @@ impl Stamp {
 /// A script to save: its path, its [`Stamp`] from before it was read, its text.
 pub(crate) type Entry<'a> = (&'a Path, Stamp, Cow<'a, str>);
 
-/// The cache of a directory, as loaded.
+/// A script of a loaded cache: its path and its text are ranges of the file.
+struct Saved {
+    path: Range<usize>,
+    stamp: Stamp,
+    text: Range<usize>,
+}
+
+/// The cache of a directory, as loaded: one allocation for all of the scripts.
 #[derive(Default)]
 pub(crate) struct ScriptCache {
     bytes: Vec<u8>,
-    /// The texts, as ranges of `bytes`.
-    entries: FxHashMap<String, (Stamp, Range<usize>)>,
+    /// Sorted by path.
+    entries: Vec<Saved>,
 }
 
 impl ScriptCache {
@@ -77,16 +85,16 @@ impl ScriptCache {
 
     /// The text of `path`, unless it changed since.
     pub(crate) fn get(&self, path: &Path, stamp: Stamp) -> Option<&str> {
-        let (saved, range) = self.entries.get(path.to_str()?)?;
-        if *saved != stamp {
-            return None;
-        }
-        std::str::from_utf8(&self.bytes[range.clone()]).ok()
+        let path = path.to_str()?.as_bytes();
+        let saved_path = |e: &Saved| self.bytes.get(e.path.clone()).unwrap_or_default();
+        let i = self.entries.binary_search_by(|e| saved_path(e).cmp(path)).ok()?;
+        let saved = self.entries.get(i).filter(|e| e.stamp == stamp)?;
+        std::str::from_utf8(self.bytes.get(saved.text.clone())?).ok()
     }
 }
 
 /// Reads the entries of a cache file; `None` if it is damaged.
-fn parse(bytes: &[u8]) -> Option<FxHashMap<String, (Stamp, Range<usize>)>> {
+fn parse(bytes: &[u8]) -> Option<Vec<Saved>> {
     struct Reader<'a> {
         bytes: &'a [u8],
         at: usize,
@@ -101,28 +109,38 @@ fn parse(bytes: &[u8]) -> Option<FxHashMap<String, (Stamp, Range<usize>)>> {
         }
         fn u64(&mut self) -> Option<u64> {
             let range = self.range(8)?;
-            Some(u64::from_le_bytes(self.bytes[range].try_into().ok()?))
+            Some(u64::from_le_bytes(self.bytes.get(range)?.try_into().ok()?))
         }
     }
 
-    let mut r = Reader { bytes: bytes.strip_prefix(MAGIC)?, at: 0 };
-    let mut entries = FxHashMap::default();
-    for _ in 0..r.u64()? {
+    let mut r = Reader { bytes, at: 0 };
+    let magic = r.range(MAGIC.len() as u64)?;
+    if bytes.get(magic)? != MAGIC {
+        return None;
+    }
+    let count = r.u64()?;
+    // A damaged count must not reserve more than the file can hold.
+    let most = bytes.len() / ENTRY_HEADER;
+    let mut entries = Vec::with_capacity(usize::try_from(count).ok()?.min(most));
+    for _ in 0..count {
         let modified = Duration::new(r.u64()?, u32::try_from(r.u64()?).ok()?);
         let stamp = Stamp { modified, len: r.u64()? };
         let (path_len, text_len) = (r.u64()?, r.u64()?);
         let path = r.range(path_len)?;
-        let path = std::str::from_utf8(&r.bytes[path]).ok()?.to_owned();
         let text = r.range(text_len)?;
-        entries.insert(path, (stamp, text.start + MAGIC.len()..text.end + MAGIC.len()));
+        entries.push(Saved { path, stamp, text });
     }
-    (r.at == r.bytes.len()).then_some(entries)
+    // `save` sorts them.
+    let sorted = entries.is_sorted_by_key(|e| bytes.get(e.path.clone()));
+    (sorted && r.at == bytes.len()).then_some(entries)
 }
 
 /// Writes the cache `file`, replacing it at once: another server may read it.
 pub(crate) fn save(file: &Path, entries: &[Entry<'_>]) -> io::Result<()> {
-    let entries: Vec<_> =
+    let mut entries: Vec<_> =
         entries.iter().filter_map(|(p, stamp, text)| Some((p.to_str()?, stamp, text))).collect();
+    // `ScriptCache::get` searches them by path.
+    entries.sort_unstable_by_key(|(path, ..)| *path);
     let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
     // A restarted server may save while the old one still does.

@@ -179,7 +179,18 @@ impl Default for Workspace {
 
 /// Normalizes a path into a lookup key. Windows paths are case-insensitive.
 fn path_key(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
+    let s = path.to_string_lossy();
+    if s.is_ascii() {
+        // Most paths: one allocation.
+        let mut key = String::with_capacity(s.len());
+        key.extend(s.chars().map(|c| match c {
+            '\\' => '/',
+            c if cfg!(windows) => c.to_ascii_lowercase(),
+            c => c,
+        }));
+        return key;
+    }
+    let s = s.replace('\\', "/");
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
