@@ -10,8 +10,14 @@ rust-version = "1.96"
 repository   = "https://github.com/SARDONYX-sard/papyrus"
 license      = "MIT OR Apache-2.0"
 
+# Debug information was most of `target/debug` (`.pdb` and `.rlib`), and old builds of it are never removed.
 [profile.dev]
-debug = 1
+# Backtraces still have the file and the line. For the values of variables in a debugger, set it to `true`.
+debug = "line-tables-only"
+
+# The dependencies: nobody steps through them.
+[profile.dev.package."*"]
+debug = false
 
 [profile.dev.package]
 # These speed up local tests.
