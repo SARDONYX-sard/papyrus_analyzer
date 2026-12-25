@@ -7,6 +7,9 @@
 //! the presence of `Form`), and member checks only when the whole `extends`
 //! chain of the receiver is known. Without the game sources every name would
 //! look unresolved.
+//!
+//! The compiler always runs them ([`diagnostics_with_bodies`]): code made from
+//! names that nobody resolved would do something else than the source says.
 
 use papyrus_intern::Name;
 use papyrus_parser::{
@@ -162,13 +165,15 @@ pub struct CheckedBodies(FxHashMap<TextSize, (Body, TypeckResult)>);
 
 impl CheckedBodies {
     /// The body of the `FUNCTION` or `EVENT` node `node`, when it was checked
-    /// (not when the file has syntax errors or the game scripts are unknown).
+    /// (not when the file has syntax errors).
     pub fn take(&mut self, node: SyntaxNode<'_>) -> Option<(Body, TypeckResult)> {
         self.0.remove(&node.text_range().start())
     }
 }
 
-/// Like [`diagnostics_of`], also keeping the checked bodies.
+/// Like [`diagnostics_of`] for the compiler: also keeps the checked bodies, and
+/// checks names and types even if the game scripts are unknown. What is missing
+/// is an error then, as it is for the official compiler.
 pub fn diagnostics_with_bodies(
     ws: &Workspace,
     file: FileId,
@@ -200,7 +205,8 @@ fn check(
         check_initializers(sema, &mut out);
     }
     // Name resolution on broken code is noisy; fix the syntax first.
-    if !has_syntax_errors && ws.script(Name::new("Form")).is_some() {
+    let compiles = bodies.is_some();
+    if !has_syntax_errors && (compiles || ws.script(Name::new("Form")).is_some()) {
         check_names(sema, &mut out);
         check_types(sema, &mut out, bodies);
     }

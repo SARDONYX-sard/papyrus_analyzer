@@ -4,7 +4,7 @@ use expect_test::{Expect, expect};
 use papyrus_ide::Workspace;
 use papyrus_pex::{PexFile, disasm::DisasmOptions};
 
-use crate::{CompileOptions, compile};
+use crate::{CompileError, CompileOptions, compile};
 
 fn check(src: &str, options: CompileOptions, expect: Expect) {
     let mut ws = Workspace::new();
@@ -181,4 +181,33 @@ fn header_follows_the_options() {
     assert_eq!(pex.debug_info.unwrap().modification_time, 42);
     // The same options, the same bytes.
     assert_eq!(compile(&ws, file, &options).unwrap().to_bytes().unwrap(), bytes);
+}
+
+/// The errors of a script that is alone in the workspace: no game scripts.
+fn errors_alone(src: &str) -> Vec<String> {
+    let mut ws = Workspace::new();
+    let file = ws.set_open(PathBuf::from("/ws/T.psc"), Arc::from(src), 0);
+    match compile(&ws, file, &CompileOptions::default()) {
+        Ok(_) => Vec::new(),
+        Err(CompileError::Diagnostics(errors)) => errors.into_iter().map(|e| e.message).collect(),
+        Err(CompileError::Unreadable) => panic!("unreadable"),
+    }
+}
+
+/// Names and types are checked without the game scripts too. A script that
+/// compiled with `Return None` for the call of an unknown function did
+/// something else in the game than its source says.
+#[test]
+fn unknown_names_are_errors_without_the_game_scripts() {
+    let twice = "Int Function Twice(Int x)\n    Return Add(x, x)\nEndFunction\n";
+    let errors = errors_alone(&format!("ScriptName T extends Base\n{twice}"));
+    assert!(errors.iter().any(|e| e == "unknown script `Base`"), "{errors:?}");
+    let errors = errors_alone(&format!("ScriptName T\n{twice}"));
+    assert!(errors.iter().any(|e| e.contains("Add")), "{errors:?}");
+    let errors = errors_alone("ScriptName T\nInt Function F()\n    Return \"text\"\nEndFunction\n");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+
+    // What needs no other script compiles.
+    let add = "Int Function Add(Int a, Int b)\n    Return a + b\nEndFunction\n";
+    assert_eq!(errors_alone(&format!("ScriptName T\n{twice}{add}")), [""; 0]);
 }
