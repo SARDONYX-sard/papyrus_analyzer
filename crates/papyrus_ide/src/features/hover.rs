@@ -1,5 +1,7 @@
 //! Hover information: the declaration and the documentation of a name.
 
+use std::fmt::Write as _;
+
 use papyrus_parser::{SyntaxKind, TextRange, TextSize, attrs};
 use stdx::num::{to_u32, to_usize};
 use stdx::text::line_start;
@@ -215,7 +217,7 @@ fn operator_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
             _ => None,
         };
         if let Some(line) = line {
-            markdown.push_str(&format!("\n\nHere: {line}"));
+            let _ = write!(markdown, "\n\nHere: {line}");
         }
     }
     Some(HoverResult { range: tok.text_range(), markdown })
@@ -233,7 +235,7 @@ fn keyword_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
             if let Some(target) = name_hover(sema, offset) {
                 let mut head = format!("`Parent` is the parent script:\n\n{}", target.markdown);
                 if let Some(called) = parent_member(sema, tok) {
-                    head.push_str(&format!("\n\nCalls:\n\n{called}"));
+                    let _ = write!(head, "\n\nCalls:\n\n{called}");
                 }
                 markdown = format!("{head}\n\n---\n\n{markdown}");
             }
@@ -266,7 +268,7 @@ fn name_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
     let info = def_info(sema, def);
     let mut markdown = info.markdown_head();
     if let Some(line) = nullness_line(sema, range) {
-        markdown.push_str(&format!("\n\n{line}"));
+        let _ = write!(markdown, "\n\n{line}");
     }
     if !info.docs.is_empty() {
         markdown.push_str("\n\n---\n\n");

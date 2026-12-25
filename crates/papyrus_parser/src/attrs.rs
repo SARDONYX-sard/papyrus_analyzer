@@ -19,6 +19,8 @@
 //! its line, or an inner one below code, applies to nothing
 //! ([`misplaced`]).
 
+use std::fmt::Write as _;
+
 use crate::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 
 /// An attribute of a comment.
@@ -189,7 +191,7 @@ pub fn normalize(comment: &str) -> Option<String> {
     let mut out = format!("; #{}[{path}", if inner { "!" } else { "" });
     if attr.contains('(') {
         let args: Vec<String> = args.iter().map(|a| a.replace('-', "_")).collect();
-        out.push_str(&format!("({})", args.join(", ")));
+        let _ = write!(out, "({})", args.join(", "));
     }
     out.push(']');
     if !rest.is_empty() {

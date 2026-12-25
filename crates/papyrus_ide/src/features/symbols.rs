@@ -1,5 +1,7 @@
 //! Document outline and workspace-wide symbol search.
 
+use std::fmt::Write as _;
+
 use papyrus_intern::Name;
 use papyrus_parser::TextRange;
 
@@ -97,7 +99,7 @@ pub fn document_symbols(ws: &Workspace, file: FileId) -> Vec<DocumentSymbol> {
     let end = top.iter().map(|s| s.full_range.end()).max().unwrap_or(focus.end()).max(focus.end());
     let mut detail = format!("ScriptName {name}");
     if let Some(ext) = index.extends {
-        detail.push_str(&format!(" extends {ext}"));
+        let _ = write!(detail, " extends {ext}");
     }
     crate::index::render_flags(&mut detail, index.flags, &index.user_flags);
     vec![DocumentSymbol {

@@ -219,9 +219,9 @@ impl Server {
         let manifest = path.with_file_name(papyrus_project::MANIFEST_NAME);
         let local_path = path.with_file_name(papyrus_project::LOCAL_MANIFEST_NAME);
         let (manifest_text, local_text) = if *path == manifest {
-            (text.clone(), self.doc_or_disk(&local_path))
+            (text, self.doc_or_disk(&local_path))
         } else {
-            (self.doc_or_disk(&manifest).unwrap_or_default(), Some(text.clone()))
+            (self.doc_or_disk(&manifest).unwrap_or_default(), Some(text))
         };
         let vars = papyrus_project::manifest_variables(
             &manifest,

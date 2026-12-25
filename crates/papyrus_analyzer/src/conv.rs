@@ -1,6 +1,7 @@
 //! Conversions between protocol types and IDE types.
 
 use std::{
+    fmt::Write as _,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -39,7 +40,9 @@ pub(crate) fn path_to_uri(path: &Path) -> Uri {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 out.push(char::from(b));
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     Uri::from_str(&out).unwrap_or_else(|_| Uri::from_str("file:///").expect("valid uri"))

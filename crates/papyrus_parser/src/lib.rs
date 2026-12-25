@@ -35,6 +35,8 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+use std::fmt::Write as _;
+
 use std::fmt;
 
 pub use text_size::{TextRange, TextSize};
@@ -122,7 +124,7 @@ impl<'a> Parse<'a> {
     pub fn debug_dump(&self) -> String {
         let mut out = self.syntax_node().debug_dump();
         for e in &self.errors {
-            out.push_str(&format!("error {:?}: {}\n", e.range, e.message));
+            let _ = writeln!(out, "error {:?}: {}", e.range, e.message);
         }
         out
     }

@@ -15,6 +15,8 @@ pub(crate) mod signature_help;
 pub(crate) mod snippets;
 pub(crate) mod symbols;
 
+use std::fmt::Write as _;
+
 use papyrus_intern::Name;
 use papyrus_parser::{
     SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
@@ -139,11 +141,11 @@ impl DefInfo {
     pub(crate) fn markdown_head(&self) -> String {
         let mut out = String::new();
         if let Some(path) = &self.path {
-            out.push_str(&format!("```papyrus\n{path}\n```\n"));
+            let _ = write!(out, "```papyrus\n{path}\n```\n");
         }
-        out.push_str(&format!("```papyrus\n{}\n```", self.signature));
+        let _ = write!(out, "```papyrus\n{}\n```", self.signature);
         if let Some(container) = &self.container {
-            out.push_str(&format!("\n*{container}*"));
+            let _ = write!(out, "\n*{container}*");
         }
         out
     }
@@ -154,7 +156,7 @@ fn script_header(sema: &Sema<'_>, file: FileId) -> String {
     let index = &sema.ws.file(file).index;
     let mut out = format!("ScriptName {}", index.name_str());
     if let Some(ext) = index.extends {
-        out.push_str(&format!(" extends {ext}"));
+        let _ = write!(out, " extends {ext}");
     }
     out
 }
@@ -187,7 +189,7 @@ pub(crate) fn def_info(sema: &Sema<'_>, def: Def) -> DefInfo {
             };
             let mut signature = member.signature();
             if let Some(comment) = overrides::override_comment(sema, def) {
-                signature.push_str(&format!(" ; {comment}"));
+                let _ = write!(signature, " ; {comment}");
             }
             DefInfo {
                 signature,
