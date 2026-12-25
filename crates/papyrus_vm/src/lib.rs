@@ -32,13 +32,14 @@ pub mod natives;
 mod script;
 mod value;
 
-use std::rc::Rc;
+use std::{fmt::Write as _, rc::Rc};
 
 use papyrus_pex::pex::OpCode;
 use rustc_hash::FxHashMap;
 use stdx::num::{to_i32, to_i64, to_u32, to_usize};
 
-use crate::script::{Func, Operand, key};
+use crate::script::{Func, Operand, Property, key, lower};
+use crate::value::BaseType;
 pub use crate::{
     natives::{PAPYRUS_ANALYZER, PAPYRUS_ANALYZER_PSC},
     script::Script,
@@ -134,20 +135,27 @@ impl std::fmt::Display for VmError {
 
 struct Instance {
     /// The script, lowercase.
-    script: String,
+    script: Rc<str>,
     /// The variables of the script and its parents.
-    vars: FxHashMap<String, Value>,
-    types: FxHashMap<String, String>,
+    vars: FxHashMap<Rc<str>, Value>,
+    types: FxHashMap<Rc<str>, Rc<str>>,
     /// The current state, as written.
-    state: String,
+    state: Rc<str>,
 }
 
 struct Frame {
-    locals: FxHashMap<String, Value>,
-    types: FxHashMap<String, String>,
+    locals: FxHashMap<Rc<str>, Value>,
     this: Option<ObjId>,
     /// The script defining the running function, lowercase.
-    script: String,
+    script: Rc<str>,
+}
+
+/// How to read or write a property.
+enum Accessor {
+    /// The variable of an auto property.
+    Var(Rc<str>),
+    /// The getter or the setter, and the script defining it, lowercase.
+    Func(Rc<Func>, Rc<str>),
 }
 
 /// A registration of `RegisterForUpdate` and the like.
@@ -165,20 +173,20 @@ struct Timer {
 struct ModEventListener {
     obj: ObjId,
     /// The name of the event, lowercase.
-    event: String,
+    event: Rc<str>,
     callback: String,
 }
 
 /// The machine.
 pub struct Vm {
     loader: Box<dyn ScriptLoader>,
-    scripts: FxHashMap<String, Option<Rc<Script>>>,
+    scripts: FxHashMap<Rc<str>, Option<Rc<Script>>>,
     objects: Vec<Instance>,
     natives: FxHashMap<String, NativeFn>,
     /// `script.function` → the object and function replacing it.
-    mocks: FxHashMap<String, (ObjId, String)>,
+    mocks: FxHashMap<Rc<str>, (ObjId, String)>,
     /// The mocks running, which call the real native when they call it.
-    mocking: rustc_hash::FxHashSet<String>,
+    mocking: rustc_hash::FxHashSet<Rc<str>>,
     /// What `Debug.Trace`, `Debug.Notification`... printed.
     pub output: Vec<String>,
     /// Errors the game would log; the code went on.
@@ -267,27 +275,35 @@ impl Vm {
     }
 
     fn script(&mut self, name: &str) -> Option<Rc<Script>> {
-        let k = key(name);
-        if let Some(s) = self.scripts.get(&k) {
+        let k = lower(name);
+        if let Some(s) = self.scripts.get(&*k) {
             return s.clone();
         }
         let s = self.loader.load(name).map(Rc::new);
-        self.scripts.insert(k, s.clone());
+        self.scripts.insert(Rc::from(k), s.clone());
         s
+    }
+
+    /// The first answer of `f` for `name` and its parents.
+    fn find_up<T>(&mut self, name: &str, mut f: impl FnMut(&Rc<Script>) -> Option<T>) -> Option<T> {
+        let mut script = self.script(name)?;
+        // A script may extend itself.
+        for _ in 0..64 {
+            if let Some(found) = f(&script) {
+                return Some(found);
+            }
+            script = self.script(script.parent.as_deref()?)?;
+        }
+        f(&script)
     }
 
     /// `name` and its parents.
     fn chain(&mut self, name: &str) -> Vec<Rc<Script>> {
         let mut out = Vec::new();
-        let mut next = Some(key(name));
-        while let Some(name) = next.take() {
-            if out.len() > 64 {
-                break;
-            }
-            let Some(s) = self.script(&name) else { break };
-            next = s.parent.clone();
-            out.push(s);
-        }
+        self.find_up(name, |s| {
+            out.push(s.clone());
+            None::<()>
+        });
         out
     }
 
@@ -311,20 +327,20 @@ impl Vm {
                 vars.entry(name.clone()).or_insert(value);
             }
         }
-        let state = chain.iter().map(|s| s.auto_state.clone()).find(|s| !s.is_empty());
+        let state = chain.iter().map(|s| s.auto_state.as_str()).find(|s| !s.is_empty());
         self.objects.push(Instance {
             script: key(script),
             vars,
             types,
-            state: state.unwrap_or_default(),
+            state: Rc::from(state.unwrap_or_default()),
         });
         Ok(ObjId(self.objects.len().saturating_sub(1)))
     }
 
     /// The script of an object, as declared.
     pub fn script_of(&mut self, obj: ObjId) -> String {
-        let k = self.object(obj).map(|o| o.script.clone()).unwrap_or_default();
-        self.script(&k).map_or(k, |s| s.name.clone())
+        let (k, _) = self.script_and_state(obj);
+        self.script(&k).map_or_else(|| k.to_string(), |s| s.name.clone())
     }
 
     /// The current state of an object.
@@ -337,8 +353,9 @@ impl Vm {
     }
 
     /// The script of an object, lowercase, and its current state.
-    fn script_and_state(&self, obj: ObjId) -> (String, String) {
-        self.object(obj).map(|o| (o.script.clone(), o.state.clone())).unwrap_or_default()
+    fn script_and_state(&self, obj: ObjId) -> (Rc<str>, Rc<str>) {
+        self.object(obj)
+            .map_or_else(|| (Rc::from(""), Rc::from("")), |o| (o.script.clone(), o.state.clone()))
     }
 
     /// Follows the runs with `debugger`.
@@ -363,7 +380,7 @@ impl Vm {
             next = s.parent.clone();
             chain.push(s.clone());
         }
-        let script = chain.first().map_or_else(|| object.script.clone(), |s| s.name.clone());
+        let script = chain.first().map_or_else(|| object.script.to_string(), |s| s.name.clone());
         let mut fields = Vec::new();
         for s in &chain {
             let mut properties: Vec<_> = s.properties.values().collect();
@@ -378,7 +395,7 @@ impl Vm {
                 if var.starts_with("::") {
                     continue;
                 }
-                let name = s.variable_names.get(var).cloned().unwrap_or_else(|| var.clone());
+                let name = s.variable_names.get(var).cloned().unwrap_or_else(|| var.to_string());
                 fields.push((name, object.vars.get(var).cloned().unwrap_or_default()));
             }
         }
@@ -389,13 +406,20 @@ impl Vm {
     /// `[Script < (FF000003)>]` (no editor ID; the form ID of a reference
     /// created at run time).
     pub fn text(&self, value: &Value) -> String {
-        match value {
+        let mut out = String::new();
+        self.write_text(&mut out, value);
+        out
+    }
+
+    /// Adds [`Vm::text`] to `out`.
+    fn write_text(&self, out: &mut String, value: &Value) {
+        let _ = match value {
             Value::Object(obj) => {
                 let (script, _) = self.fields(*obj);
-                format!("[{script} < ({:08X})>]", 0xFF00_0000 | to_u32(obj.0))
+                write!(out, "[{script} < ({:08X})>]", 0xFF00_0000 | to_u32(obj.0))
             }
-            other => other.to_string(),
-        }
+            other => write!(out, "{other}"),
+        };
     }
 
     /// The parameters and locals of a frame, as declared.
@@ -403,7 +427,7 @@ impl Vm {
         (func.params.iter().chain(&func.locals))
             .filter(|(name, _)| !name.starts_with("::"))
             .map(|(name, _)| {
-                let shown = func.names.get(name).cloned().unwrap_or_else(|| name.clone());
+                let shown = func.names.get(name).cloned().unwrap_or_else(|| name.to_string());
                 (shown, frame.locals.get(name).cloned().unwrap_or_default())
             })
             .collect()
@@ -460,7 +484,7 @@ impl Vm {
             self.error_sites.resize(errors_before, None);
         }
         let script =
-            self.script(&frame.script).map_or_else(|| frame.script.clone(), |s| s.name.clone());
+            self.script(&frame.script).map_or_else(|| frame.script.to_string(), |s| s.name.clone());
         let site =
             ErrorSite { script, function: func.name.clone(), line: func.lines.get(pc).copied() };
         self.error_sites.resize(self.errors.len(), Some(site));
@@ -470,7 +494,7 @@ impl Vm {
     pub fn call(&mut self, obj: ObjId, name: &str, args: &[Value]) -> Result<Value, VmError> {
         let (script, state) = self.script_and_state(obj);
         let (func, defined) = self
-            .resolve(&script, &state, &key(name))
+            .resolve(&script, &state, &lower(name))
             .ok_or_else(|| VmError::UnknownFunction(name.to_owned()))?;
         self.invoke(func, Some(obj), &defined, args)
     }
@@ -483,7 +507,7 @@ impl Vm {
         args: &[Value],
     ) -> Result<Value, VmError> {
         let (func, defined) = self
-            .resolve(script, "", &key(name))
+            .resolve(script, "", &lower(name))
             .ok_or_else(|| VmError::UnknownFunction(format!("{script}.{name}")))?;
         self.invoke(func, None, &defined, args)
     }
@@ -492,7 +516,7 @@ impl Vm {
     /// parent) defines it, else does nothing, like the game.
     pub fn send_event(&mut self, obj: ObjId, name: &str, args: &[Value]) -> Result<(), VmError> {
         let (script, state) = self.script_and_state(obj);
-        match self.resolve(&script, &state, &key(name)) {
+        match self.resolve(&script, &state, &lower(name)) {
             Some((func, defined)) => self.invoke(func, Some(obj), &defined, args).map(drop),
             None => Ok(()),
         }
@@ -571,15 +595,20 @@ impl Vm {
             Some((script, function)) => (Some(script), function),
             None => (None, native),
         };
-        let declaring: Option<Vec<String>> = script.map(|script| {
-            let mut names: Vec<String> = self.chain(script).iter().map(|s| key(&s.name)).collect();
+        let declaring: Option<Vec<Rc<str>>> = script.map(|script| {
+            let mut names: Vec<Rc<str>> =
+                self.chain(script).iter().map(|s| s.key.clone()).collect();
             names.push(key(script));
             names
         });
         (self.native_calls.iter())
             .filter(|c| c.function.eq_ignore_ascii_case(function))
             .filter(|c| on.is_none_or(|obj| c.this == Some(obj)))
-            .filter(|c| declaring.as_ref().is_none_or(|names| names.contains(&key(&c.script))))
+            .filter(|c| {
+                declaring
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&c.script)))
+            })
             .count()
     }
 
@@ -607,15 +636,15 @@ impl Vm {
 
     /// Finds `name` up the chain of `script`, the functions of `state`
     /// first; returns it with the script defining it.
-    fn resolve(&mut self, script: &str, state: &str, name: &str) -> Option<(Rc<Func>, String)> {
-        self.chain(script).into_iter().find_map(|s| Some((s.function(state, name)?, key(&s.name))))
+    fn resolve(&mut self, script: &str, state: &str, name: &str) -> Option<(Rc<Func>, Rc<str>)> {
+        self.find_up(script, |s| Some((s.function(state, name)?, s.key.clone())))
     }
 
     fn invoke(
         &mut self,
         func: Rc<Func>,
         this: Option<ObjId>,
-        script: &str,
+        script: &Rc<str>,
         args: &[Value],
     ) -> Result<Value, VmError> {
         if func.native {
@@ -624,24 +653,17 @@ impl Vm {
         if self.depth >= 512 {
             return Err(VmError::StackOverflow);
         }
-        let mut frame = Frame {
-            locals: FxHashMap::default(),
-            types: FxHashMap::default(),
-            this,
-            script: script.to_owned(),
-        };
+        let mut frame = Frame { locals: FxHashMap::default(), this, script: script.clone() };
         for (i, (name, ty)) in func.params.iter().enumerate() {
             let value = args.get(i).cloned().unwrap_or_else(|| Value::default_of(ty));
             frame.locals.insert(name.clone(), cast(self, value, ty));
-            frame.types.insert(name.clone(), ty.clone());
         }
         for (name, ty) in &func.locals {
             frame.locals.insert(name.clone(), Value::default_of(ty));
-            frame.types.insert(name.clone(), ty.clone());
         }
         let traced = self.debugger.is_some();
         if traced {
-            let script = self.script(script).map_or_else(|| script.to_owned(), |s| s.name.clone());
+            let script = self.script(script).map_or_else(|| script.to_string(), |s| s.name.clone());
             self.stack.push(StackFrame {
                 script,
                 function: func.name.clone(),
@@ -667,12 +689,12 @@ impl Vm {
         args: &[Value],
     ) -> Result<Value, VmError> {
         let script_name = self.script(script).map_or_else(|| script.to_owned(), |s| s.name.clone());
-        let native_key = format!("{script}.{}", key(&func.name));
+        let native_key = &func.full_key;
         // A mock runs instead, unless it is running already (a mock may call
         // the native it replaces).
         let mock =
-            self.mocks.get(&native_key).cloned().filter(|_| !self.mocking.contains(&native_key));
-        let native = self.natives.get(&native_key).cloned();
+            self.mocks.get(native_key).cloned().filter(|_| !self.mocking.contains(native_key));
+        let native = self.natives.get(&**native_key).cloned();
         self.native_calls.push(NativeCall {
             script: script_name,
             function: func.name.clone(),
@@ -682,7 +704,7 @@ impl Vm {
         });
         if let Some((obj, function)) = mock {
             let (mock_script, state) = self.script_and_state(obj);
-            let Some((f, defined)) = self.resolve(&mock_script, &state, &key(&function)) else {
+            let Some((f, defined)) = self.resolve(&mock_script, &state, &lower(&function)) else {
                 return Err(VmError::UnknownFunction(function));
             };
             // One more parameter than the native: the object it is called on.
@@ -692,7 +714,7 @@ impl Vm {
             }
             self.mocking.insert(native_key.clone());
             let result = self.invoke(f, Some(obj), &defined, &mock_args);
-            self.mocking.remove(&native_key);
+            self.mocking.remove(native_key);
             return result;
         }
         let value = match native {
@@ -776,8 +798,11 @@ impl Vm {
                 }
                 OpCode::Cast => {
                     let v = arg(self, frame, 1);
-                    let ty = self.type_of(frame, operand(a, 0));
-                    let v = cast(self, v, &ty);
+                    let ty = self.type_of(func, frame, operand(a, 0));
+                    let v = match ty {
+                        Some(ty) => cast(self, v, &ty),
+                        None => v,
+                    };
                     self.write(frame, operand(a, 0), v);
                 }
                 OpCode::CmpEq | OpCode::CmpLt | OpCode::CmpLe | OpCode::CmpGt | OpCode::CmpGe => {
@@ -805,11 +830,11 @@ impl Vm {
                     let v = match receiver {
                         Value::Object(obj) => {
                             let (script, state) = self.script_and_state(obj);
-                            match self.resolve(&script, &state, &name) {
+                            match self.resolve(&script, &state, name) {
                                 Some((f, defined)) => self.invoke(f, Some(obj), &defined, &args)?,
                                 // `GotoState` sends these whether the script
                                 // handles them or not.
-                                None if matches!(name.as_str(), "onbeginstate" | "onendstate") => {
+                                None if matches!(name, "onbeginstate" | "onendstate") => {
                                     Value::None
                                 }
                                 None => {
@@ -830,8 +855,11 @@ impl Vm {
                     let name = operand_name(operand(a, 0));
                     let args: Vec<Value> = a.iter().skip(3).map(|o| self.read(frame, o)).collect();
                     let parent = self.script(&frame.script).and_then(|s| s.parent.clone());
-                    let state = frame.this.map_or("", |o| self.state_of(o)).to_owned();
-                    let v = match parent.and_then(|p| self.resolve(&p, &state, &name)) {
+                    let state = frame
+                        .this
+                        .map(|o| self.script_and_state(o).1)
+                        .unwrap_or_else(|| Rc::from(""));
+                    let v = match parent.and_then(|p| self.resolve(&p, &state, name)) {
                         Some((f, defined)) => self.invoke(f, frame.this, &defined, &args)?,
                         None => Value::None,
                     };
@@ -841,7 +869,7 @@ impl Vm {
                     let script = operand_name(operand(a, 0));
                     let name = operand_name(operand(a, 1));
                     let args: Vec<Value> = a.iter().skip(4).map(|o| self.read(frame, o)).collect();
-                    let v = match self.resolve(&script, "", &name) {
+                    let v = match self.resolve(script, "", name) {
                         Some((f, defined)) => self.invoke(f, None, &defined, &args)?,
                         None => {
                             self.errors.push(format!("Unknown function {script}.{name}"));
@@ -859,13 +887,15 @@ impl Vm {
                 }
                 OpCode::StrCat => {
                     let (x, y) = (arg(self, frame, 1), arg(self, frame, 2));
-                    let v = format!("{}{}", self.text(&x), self.text(&y));
+                    let mut v = String::new();
+                    self.write_text(&mut v, &x);
+                    self.write_text(&mut v, &y);
                     self.write(frame, operand(a, 0), Value::Str(Rc::from(v)));
                 }
                 OpCode::PropGet => {
                     let name = operand_name(operand(a, 0));
                     let v = match arg(self, frame, 1) {
-                        Value::Object(obj) => self.get_property(obj, &name)?,
+                        Value::Object(obj) => self.get_property(obj, name)?,
                         _ => {
                             self.errors.push(format!("Cannot get {name} of a None object"));
                             Value::None
@@ -877,15 +907,16 @@ impl Vm {
                     let name = operand_name(operand(a, 0));
                     let value = arg(self, frame, 2);
                     match arg(self, frame, 1) {
-                        Value::Object(obj) => self.set_property(obj, &name, value)?,
+                        Value::Object(obj) => self.set_property(obj, name, value)?,
                         _ => self.errors.push(format!("Cannot set {name} of a None object")),
                     }
                 }
                 OpCode::ArrayCreate => {
-                    let ty = self.type_of(frame, operand(a, 0));
-                    let elem = ty.strip_suffix("[]").unwrap_or(&ty).to_owned();
+                    let ty = self.type_of(func, frame, operand(a, 0));
+                    let ty = ty.as_deref().unwrap_or_default();
+                    let elem = ty.strip_suffix("[]").unwrap_or(ty);
                     let size = to_usize(arg(self, frame, 1).as_int().clamp(0, 128));
-                    let array = vec![Value::default_of(&elem); size];
+                    let array = vec![Value::default_of(elem); size];
                     self.write(
                         frame,
                         operand(a, 0),
@@ -969,38 +1000,49 @@ impl Vm {
 
     fn get_property(&mut self, obj: ObjId, name: &str) -> Result<Value, VmError> {
         let (script, _) = self.script_and_state(obj);
-        for s in self.chain(&script) {
-            let Some(p) = s.properties.get(name) else { continue };
-            if let Some(var) = &p.auto_var {
-                return Ok(
-                    (self.object(obj).and_then(|o| o.vars.get(var).cloned())).unwrap_or_default()
-                );
+        match self.accessor(&script, name, |p| p.getter.as_ref()) {
+            Some(Accessor::Var(var)) => {
+                Ok((self.object(obj).and_then(|o| o.vars.get(&var).cloned())).unwrap_or_default())
             }
-            if let Some(get) = p.getter.clone() {
-                return self.invoke(get, Some(obj), &key(&s.name), &[]);
+            Some(Accessor::Func(get, script)) => self.invoke(get, Some(obj), &script, &[]),
+            None => {
+                self.errors.push(format!("Property {name} not found"));
+                Ok(Value::None)
             }
         }
-        self.errors.push(format!("Property {name} not found"));
-        Ok(Value::None)
     }
 
     fn set_property(&mut self, obj: ObjId, name: &str, value: Value) -> Result<(), VmError> {
         let (script, _) = self.script_and_state(obj);
-        for s in self.chain(&script) {
-            let Some(p) = s.properties.get(name) else { continue };
-            if let Some(var) = &p.auto_var {
+        match self.accessor(&script, name, |p| p.setter.as_ref()) {
+            Some(Accessor::Var(var)) => {
                 if let Some(object) = self.objects.get_mut(obj.0) {
-                    object.vars.insert(var.clone(), value);
+                    object.vars.insert(var, value);
                 }
-                return Ok(());
             }
-            if let Some(set) = p.setter.clone() {
-                self.invoke(set, Some(obj), &key(&s.name), &[value])?;
-                return Ok(());
+            Some(Accessor::Func(set, script)) => {
+                self.invoke(set, Some(obj), &script, &[value])?;
             }
+            None => self.errors.push(format!("Property {name} not found")),
         }
-        self.errors.push(format!("Property {name} not found"));
         Ok(())
+    }
+
+    /// How to access the property `name` of `script` or its parents; `function` is
+    /// its getter or its setter.
+    fn accessor(
+        &mut self,
+        script: &str,
+        name: &str,
+        function: impl Fn(&Property) -> Option<&Rc<Func>>,
+    ) -> Option<Accessor> {
+        self.find_up(script, |s| {
+            let property = s.properties.get(name)?;
+            match &property.auto_var {
+                Some(var) => Some(Accessor::Var(var.clone())),
+                None => Some(Accessor::Func(function(property)?.clone(), s.key.clone())),
+            }
+        })
     }
 
     fn read(&self, frame: &Frame, operand: &Operand) -> Value {
@@ -1009,9 +1051,9 @@ impl Vm {
             return v.clone();
         }
         let this = frame.this.and_then(|o| self.object(o));
-        match name.as_str() {
+        match &**name {
             "self" => frame.this.map_or(Value::None, Value::Object),
-            "::state" => this.map_or(Value::None, |o| Value::Str(Rc::from(o.state.as_str()))),
+            "::state" => this.map_or(Value::None, |o| Value::Str(o.state.clone())),
             _ => this.and_then(|o| o.vars.get(name)).cloned().unwrap_or_default(),
         }
     }
@@ -1025,28 +1067,27 @@ impl Vm {
         let Some(object) = frame.this.and_then(|this| self.objects.get_mut(this.0)) else {
             return;
         };
-        if name == "::state" {
-            object.state = value.to_string();
+        if &**name == "::state" {
+            object.state = match value {
+                Value::Str(state) => state,
+                other => Rc::from(other.to_string()),
+            };
         } else {
             object.vars.insert(name.clone(), value);
         }
     }
 
-    fn type_of(&self, frame: &Frame, operand: &Operand) -> String {
-        let Operand::Name(name) = operand else { return String::new() };
-        frame
-            .types
-            .get(name)
+    fn type_of(&self, func: &Func, frame: &Frame, operand: &Operand) -> Option<Rc<str>> {
+        let Operand::Name(name) = operand else { return None };
+        (func.types.get(name))
             .or_else(|| frame.this.and_then(|o| self.object(o)?.types.get(name)))
             .cloned()
-            .unwrap_or_default()
     }
 
     /// Whether `obj` is a `script` (or extends it).
     fn is_a(&mut self, obj: ObjId, script: &str) -> bool {
         let (own, _) = self.script_and_state(obj);
-        let target = key(script);
-        self.chain(&own).iter().any(|s| key(&s.name) == target)
+        self.find_up(&own, |s| s.key.eq_ignore_ascii_case(script).then_some(())).is_some()
     }
 }
 
@@ -1065,10 +1106,10 @@ fn operand(args: &[Operand], i: usize) -> &Operand {
     args.get(i).unwrap_or(&Operand::None)
 }
 
-fn operand_name(operand: &Operand) -> String {
+fn operand_name(operand: &Operand) -> &str {
     match operand {
-        Operand::Name(n) => n.clone(),
-        _ => String::new(),
+        Operand::Name(n) => n,
+        _ => "",
     }
 }
 
@@ -1085,16 +1126,16 @@ fn cast(vm: &mut Vm, value: Value, ty: &str) -> Value {
     if ty.is_empty() || ty.ends_with("[]") {
         return value;
     }
-    match ty.to_ascii_lowercase().as_str() {
-        "int" => Value::Int(value.as_int()),
-        "float" => Value::Float(value.as_float()),
-        "bool" => Value::Bool(value.truthy()),
-        "string" => match value {
+    match BaseType::of(ty) {
+        BaseType::Int => Value::Int(value.as_int()),
+        BaseType::Float => Value::Float(value.as_float()),
+        BaseType::Bool => Value::Bool(value.truthy()),
+        BaseType::String => match value {
             Value::Str(s) => Value::Str(s),
             other => Value::Str(Rc::from(vm.text(&other))),
         },
-        "var" | "none" => value,
-        _ => match value {
+        BaseType::Any => value,
+        BaseType::Object => match value {
             // A failed cast between objects gives `None`.
             Value::Object(obj) if vm.is_a(obj, ty) => value,
             _ => Value::None,

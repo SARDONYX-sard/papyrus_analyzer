@@ -8,6 +8,33 @@ use stdx::num::{f32_to_i32, i32_to_f32};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjId(pub usize);
 
+/// What a type which is not an array is.
+#[derive(Clone, Copy)]
+pub(crate) enum BaseType {
+    Int,
+    Float,
+    Bool,
+    String,
+    /// `var` and `None`: any value.
+    Any,
+    /// A script.
+    Object,
+}
+
+impl BaseType {
+    pub(crate) fn of(name: &str) -> BaseType {
+        let is = |ty: &str| name.eq_ignore_ascii_case(ty);
+        match () {
+            () if is("int") => BaseType::Int,
+            () if is("float") => BaseType::Float,
+            () if is("bool") => BaseType::Bool,
+            () if is("string") => BaseType::String,
+            () if is("var") || is("none") => BaseType::Any,
+            () => BaseType::Object,
+        }
+    }
+}
+
 /// A value.
 #[derive(Clone, Debug, Default)]
 pub enum Value {
@@ -35,12 +62,12 @@ impl Value {
         if ty.ends_with("[]") {
             return Value::None;
         }
-        match ty.to_ascii_lowercase().as_str() {
-            "int" => Value::Int(0),
-            "float" => Value::Float(0.0),
-            "bool" => Value::Bool(false),
-            "string" => Value::Str(Rc::from("")),
-            _ => Value::None,
+        match BaseType::of(ty) {
+            BaseType::Int => Value::Int(0),
+            BaseType::Float => Value::Float(0.0),
+            BaseType::Bool => Value::Bool(false),
+            BaseType::String => Value::Str(Rc::from("")),
+            BaseType::Any | BaseType::Object => Value::None,
         }
     }
 
@@ -109,7 +136,10 @@ impl Value {
     /// Ordering like `<`: numbers by value, strings ignoring case.
     pub fn compare(&self, other: &Value) -> Ordering {
         match (self, other) {
-            (Value::Str(a), Value::Str(b)) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+            (Value::Str(a), Value::Str(b)) => {
+                let (a, b) = (a.bytes(), b.bytes());
+                a.map(|b| b.to_ascii_lowercase()).cmp(b.map(|b| b.to_ascii_lowercase()))
+            }
             (a, b) if a.is_float() || b.is_float() => {
                 a.as_float().partial_cmp(&b.as_float()).unwrap_or(Ordering::Equal)
             }

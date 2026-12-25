@@ -1,7 +1,7 @@
 //! Scripts as the machine runs them: a `.pex` file with its strings resolved
 //! and names keyed in lowercase (Papyrus ignores case).
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use papyrus_pex::{
     PexFile,
@@ -9,16 +9,25 @@ use papyrus_pex::{
 };
 use rustc_hash::FxHashMap;
 
-/// A lowercase name, the key of every lookup.
-pub(crate) fn key(name: &str) -> String {
-    name.to_ascii_lowercase()
+/// `name` in lowercase, for a lookup: copied only when it has uppercase.
+pub(crate) fn lower(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// A lowercase name to keep, the key of every lookup.
+pub(crate) fn key(name: &str) -> Rc<str> {
+    Rc::from(lower(name))
 }
 
 /// An operand of an instruction.
 #[derive(Clone, Debug)]
 pub(crate) enum Operand {
     /// A variable, parameter, property or script name, lowercase.
-    Name(String),
+    Name(Rc<str>),
     None,
     Int(i32),
     Float(f32),
@@ -37,13 +46,17 @@ pub(crate) struct Inst {
 pub(crate) struct Func {
     /// As declared, for messages.
     pub(crate) name: String,
+    /// `script.function`, lowercase: the key of its native implementation.
+    pub(crate) full_key: Rc<str>,
     pub(crate) return_type: String,
     pub(crate) native: bool,
     /// Parameters, then locals: lowercase name and type.
-    pub(crate) params: Vec<(String, String)>,
-    pub(crate) locals: Vec<(String, String)>,
+    pub(crate) params: Vec<(Rc<str>, Rc<str>)>,
+    pub(crate) locals: Vec<(Rc<str>, Rc<str>)>,
+    /// The types of the parameters and locals, by lowercase name.
+    pub(crate) types: FxHashMap<Rc<str>, Rc<str>>,
     /// The names of the parameters and locals as declared, by lowercase name.
-    pub(crate) names: FxHashMap<String, String>,
+    pub(crate) names: FxHashMap<Rc<str>, String>,
     pub(crate) code: Vec<Inst>,
     /// The source line of each instruction; empty without debug info.
     pub(crate) lines: Vec<u32>,
@@ -53,7 +66,7 @@ pub(crate) struct Func {
 pub(crate) struct Property {
     /// As declared.
     pub(crate) name: String,
-    pub(crate) auto_var: Option<String>,
+    pub(crate) auto_var: Option<Rc<str>>,
     pub(crate) getter: Option<Rc<Func>>,
     pub(crate) setter: Option<Rc<Func>>,
 }
@@ -63,16 +76,18 @@ pub(crate) struct Property {
 pub struct Script {
     /// As declared.
     pub name: String,
+    /// Its name, lowercase.
+    pub(crate) key: Rc<str>,
     /// The parent script, lowercase.
-    pub(crate) parent: Option<String>,
+    pub(crate) parent: Option<Rc<str>>,
     pub(crate) auto_state: String,
     /// Variables: lowercase name, type, initial value.
-    pub(crate) variables: Vec<(String, String, Operand)>,
+    pub(crate) variables: Vec<(Rc<str>, Rc<str>, Operand)>,
     /// The names of the variables as declared, by lowercase name.
-    pub(crate) variable_names: FxHashMap<String, String>,
-    pub(crate) properties: FxHashMap<String, Property>,
+    pub(crate) variable_names: FxHashMap<Rc<str>, String>,
+    pub(crate) properties: FxHashMap<Rc<str>, Property>,
     /// Functions by lowercase state (`""`: the empty state) and name.
-    pub(crate) states: FxHashMap<String, FxHashMap<String, Rc<Func>>>,
+    pub(crate) states: FxHashMap<Rc<str>, FxHashMap<Rc<str>, Rc<Func>>>,
 }
 
 impl Script {
@@ -89,14 +104,15 @@ impl Script {
             VariableValue::Boolean(b) => Operand::Bool(b),
         };
         // Line numbers by lowercase state, function (or property) and kind.
-        let mut lines: FxHashMap<(String, String, u8), Vec<u32>> = FxHashMap::default();
+        let mut lines: FxHashMap<(Rc<str>, Rc<str>, u8), Vec<u32>> = FxHashMap::default();
         for f in pex.debug_info.iter().flat_map(|d| &d.functions) {
             let at = (key(&s(f.state_name)), key(&s(f.function_name)), f.function_type.to_u8());
             lines.insert(at, f.instruction_line_numbers.iter().map(|&l| u32::from(l)).collect());
         }
+        let script = key(&s(object.name));
         let func = |name: String, info: &FunctionInfo, at: (&str, DebugFunctionType)| {
             let slots = |v: &[papyrus_pex::pex::VariableType]| {
-                v.iter().map(|p| (key(&s(p.name)), s(p.ty))).collect()
+                v.iter().map(|p| (key(&s(p.name)), Rc::from(s(p.ty)))).collect::<Vec<_>>()
             };
             let names = (info.params.iter().chain(&info.locals))
                 .map(|p| (key(&s(p.name)), s(p.name)))
@@ -104,8 +120,10 @@ impl Script {
             Rc::new(Func {
                 return_type: s(info.return_type),
                 native: info.is_native(),
+                types: slots(&info.params).into_iter().chain(slots(&info.locals)).collect(),
                 params: slots(&info.params),
                 locals: slots(&info.locals),
+                full_key: Rc::from(format!("{script}.{}", lower(&name))),
                 names,
                 code: info
                     .instructions
@@ -122,12 +140,13 @@ impl Script {
         let parent = s(object.parent_class_name);
         Some(Script {
             name: s(object.name),
+            key: script.clone(),
             parent: (!parent.is_empty()).then(|| key(&parent)),
             auto_state: s(object.auto_state_name),
             variables: object
                 .variables
                 .iter()
-                .map(|v| (key(&s(v.name)), s(v.type_name), operand(&v.value)))
+                .map(|v| (key(&s(v.name)), Rc::from(s(v.type_name)), operand(&v.value)))
                 .collect(),
             variable_names: object.variables.iter().map(|v| (key(&s(v.name)), s(v.name))).collect(),
             properties: object
@@ -172,7 +191,7 @@ impl Script {
 
     /// The function `name` of `state`, else of the empty state.
     pub(crate) fn function(&self, state: &str, name: &str) -> Option<Rc<Func>> {
-        let state = key(state);
+        let state = lower(state);
         let in_state = |st: &str| self.states.get(st).and_then(|fs| fs.get(name)).cloned();
         (!state.is_empty()).then(|| in_state(&state)).flatten().or_else(|| in_state(""))
     }
