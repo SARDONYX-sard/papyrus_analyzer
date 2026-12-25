@@ -521,9 +521,10 @@ impl<'s, 'a> Ctx<'s, 'a> {
             .collect();
         if matching.len() > MAX_SCRIPTS {
             // Prefer names that start with the whole prefix.
-            let prefix = self.prefix.to_ascii_lowercase();
+            let prefix = &self.prefix;
             matching.sort_by_key(|(name, _)| {
-                (!name.as_str().to_ascii_lowercase().starts_with(&prefix), name.as_str().len())
+                let name = name.as_str();
+                (!stdx::text::starts_with_ignore_case(name, prefix), name.len())
             });
             matching.truncate(MAX_SCRIPTS);
             self.out.is_incomplete = true;

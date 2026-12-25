@@ -216,8 +216,7 @@ fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
     if name.eq_ignore_ascii_case(query) {
         return Some(0);
     }
-    let start = name.as_bytes().get(..query.len());
-    if start.is_some_and(|s| s.eq_ignore_ascii_case(query.as_bytes())) {
+    if stdx::text::starts_with_ignore_case(name, query) {
         return Some(2);
     }
     // A subsequence first: most names are not, and what contains the query is.

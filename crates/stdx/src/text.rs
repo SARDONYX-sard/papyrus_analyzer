@@ -27,6 +27,12 @@ pub fn offset_in(text: &str, part: &str) -> usize {
     part.as_ptr().addr().saturating_sub(text.as_ptr().addr())
 }
 
+/// Whether `text` starts with `prefix`, ignoring ASCII case.
+pub fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    let start = text.as_bytes().get(..prefix.len());
+    start.is_some_and(|s| s.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// Whether `text` contains `needle`, ignoring ASCII case, without a lowercase copy.
 pub fn contains_ignore_case(text: &str, needle: &str) -> bool {
     /// As many bytes as compilers compare at once.
@@ -64,6 +70,14 @@ mod tests {
         assert_eq!((next_line(text, 0), next_line(text, 9)), (3, 10));
         assert_eq!((indent("  cd"), indent("ef"), indent("   ")), ("  ", "", "   "));
         assert_eq!(offset_in(text, &text[5..7]), 5);
+    }
+
+    #[test]
+    fn starts() {
+        assert!(starts_with_ignore_case("Actor", "aCT"));
+        assert!(starts_with_ignore_case("Actor", ""));
+        assert!(!starts_with_ignore_case("Act", "Actor"));
+        assert!(!starts_with_ignore_case("日本", "日a"));
     }
 
     #[test]
