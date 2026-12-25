@@ -186,11 +186,23 @@ pub(crate) fn run(args: &[String]) -> i32 {
             config
         }
     };
-    // Files are independent (lints look at one script): each gets its own
-    // copy of the workspace, in parallel; reports keep the order of the files.
+    // Files are independent (lints look at one script): in parallel, each thread
+    // with its own copy of the workspace; reports keep the order of the files.
     use rayon::prelude::*;
-    let reports: Vec<FileReport> =
-        scripts.par_iter().map(|p| lint_file(p, &config_of(p), fix, manual_fixes, &base)).collect();
+    let reports: Vec<FileReport> = scripts
+        .par_iter()
+        .map_init(
+            || base.clone(),
+            |ws, path| {
+                let Some(text) = papyrus_ide::read_file(path) else { return FileReport::default() };
+                let file = ws.set_open(path.clone(), Arc::from(text), 0);
+                let report = lint_file(path, &config_of(path), fix, manual_fixes, ws, file);
+                // The next file does not see this one as open, nor its fixes.
+                ws.restore(file, &base);
+                report
+            },
+        )
+        .collect();
     let (mut warnings, mut errors, mut fixed, mut fixed_files) =
         (0_usize, 0_usize, 0_usize, 0_usize);
     for report in reports {
@@ -302,17 +314,16 @@ struct FileReport {
     fixed: usize,
 }
 
+/// Lints, and fixes with `fix`, the script `path`, opened as `file`.
 fn lint_file(
     path: &Path,
     config: &LintConfig,
     fix: bool,
     manual_fixes: bool,
-    base: &Workspace,
+    ws: &mut Workspace,
+    file: papyrus_ide::FileId,
 ) -> FileReport {
     let mut report = FileReport::default();
-    let Some(text) = papyrus_ide::read_file(path) else { return report };
-    let mut ws = base.clone();
-    let file = ws.set_open(path.to_path_buf(), Arc::from(text.as_str()), 0);
     // Like `fmt`: writing other encodings (often Windows-1252) back as UTF-8
     // would change more than the fixes.
     let bytes = std::fs::read(path).unwrap_or_default();
@@ -322,7 +333,7 @@ fn lint_file(
         report.notes.push(format!("{}: not fixed: not UTF-8", path.display()));
     }
     if fix && utf8 {
-        let (new, applied) = papyrus_lint::fix_all(&mut ws, file, config, manual_fixes);
+        let (new, applied) = papyrus_lint::fix_all(ws, file, config, manual_fixes);
         if applied > 0 {
             let mut out = Vec::with_capacity(new.len().saturating_add(3));
             if bom {
@@ -337,7 +348,7 @@ fn lint_file(
     }
     // What is left (everything without `--fix`).
     let text = ws.text(file).unwrap_or_default();
-    for d in papyrus_lint::lint(&ws, file, config) {
+    for d in papyrus_lint::lint(ws, file, config) {
         let before = &text[..usize::from(d.range.start()).min(text.len())];
         let line = before.matches('\n').count().saturating_add(1);
         let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()).saturating_add(1);
