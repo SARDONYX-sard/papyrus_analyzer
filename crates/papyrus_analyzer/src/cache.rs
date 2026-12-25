@@ -4,6 +4,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use crate::script_cache;
+use stdx::num::u64_to_f64;
 
 const USAGE: &str = "\
 usage: papyrus_analyzer cache <COMMAND>
@@ -45,7 +46,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     println!(
         "deleted {} files, {:.1} MB, from {}",
         cleaned.files,
-        cleaned.bytes as f64 / 1e6,
+        u64_to_f64(cleaned.bytes) / 1e6,
         dir.display()
     );
     for error in &cleaned.errors {

@@ -20,6 +20,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use stdx::num::to_u64;
+
 /// Directories with fewer scripts are read fast enough.
 pub(crate) const MIN_SCRIPTS: usize = 500;
 
@@ -114,7 +116,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Saved>> {
     }
 
     let mut r = Reader { bytes, at: 0 };
-    let magic = r.range(MAGIC.len() as u64)?;
+    let magic = r.range(to_u64(MAGIC.len()))?;
     if bytes.get(magic)? != MAGIC {
         return None;
     }
@@ -148,14 +150,14 @@ pub(crate) fn save(file: &Path, entries: &[Entry<'_>]) -> io::Result<()> {
     let written = (|| {
         let mut out = io::BufWriter::new(std::fs::File::create(&temp)?);
         out.write_all(MAGIC)?;
-        out.write_all(&(entries.len() as u64).to_le_bytes())?;
+        out.write_all(&to_u64(entries.len()).to_le_bytes())?;
         for (path, stamp, text) in &entries {
             for n in [
                 stamp.modified.as_secs(),
                 u64::from(stamp.modified.subsec_nanos()),
                 stamp.len,
-                path.len() as u64,
-                text.len() as u64,
+                to_u64(path.len()),
+                to_u64(text.len()),
             ] {
                 out.write_all(&n.to_le_bytes())?;
             }
@@ -227,8 +229,8 @@ pub(crate) fn clean(dir: &Path) -> Cleaned {
         let len = entry.metadata().map_or(0, |m| m.len());
         match std::fs::remove_file(entry.path()) {
             Ok(()) => {
-                out.files += 1;
-                out.bytes += len;
+                out.files = out.files.saturating_add(1);
+                out.bytes = out.bytes.saturating_add(len);
             }
             Err(e) => out.errors.push(format!("{}: {e}", entry.path().display())),
         }

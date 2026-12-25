@@ -1,6 +1,7 @@
 //! The string table of a `.pex` file.
 
 use rustc_hash::FxHashMap;
+use stdx::num::to_u16;
 
 use papyrus_ide::index::TypeRef;
 use papyrus_intern::Name;
@@ -38,7 +39,7 @@ impl StringTable {
         if let Some(id) = with_ascii_lowercase(s, |key| self.index.get(key).copied()) {
             return id;
         }
-        let id = StringId(self.strings.len() as u16);
+        let id = StringId(to_u16(self.strings.len()));
         self.strings.push(s.to_owned());
         self.index.insert(s.to_ascii_lowercase().into_boxed_str(), id);
         id
@@ -99,7 +100,11 @@ fn with_ascii_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
         Some(buf) => {
             buf.copy_from_slice(s.as_bytes());
             buf.make_ascii_lowercase();
-            f(std::str::from_utf8(buf).expect("ASCII lowercasing keeps UTF-8"))
+            match std::str::from_utf8(buf) {
+                Ok(key) => f(key),
+                // Never: lowercasing ASCII keeps UTF-8.
+                Err(_) => f(&s.to_ascii_lowercase()),
+            }
         }
         None => f(&s.to_ascii_lowercase()),
     }

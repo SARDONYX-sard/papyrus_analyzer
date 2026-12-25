@@ -144,10 +144,9 @@ mod tests {
             panic!("{}: missing `# Examples` section", doc.name);
         });
         // After the opening fence line, `\n` or `\r\n`.
-        let fence = section.find("```papyrus").expect("papyrus code block");
-        let start = fence + section[fence..].find('\n').expect("fence line") + 1;
-        let end = section[start..].find("```").expect("closing fence");
-        &section[start..start + end]
+        let (_, block) = section.split_once("```papyrus").expect("papyrus code block");
+        let (_, code) = block.split_once('\n').expect("fence line");
+        code.split_once("```").expect("closing fence").0
     }
 
     /// The code of a doc test: the hidden lines shown.

@@ -80,7 +80,7 @@ mod tests {
         config.set("get-player-in-loop", Level::Warn).unwrap();
         let diags = crate::lint(&ws, file, &config);
         let line = |d: &papyrus_ide::Diagnostic| {
-            src[..usize::from(d.range.start())].matches('\n').count() + 1
+            src[..usize::from(d.range.start())].matches('\n').count().saturating_add(1)
         };
         diags.iter().map(|d| line(d).to_string()).collect()
     }

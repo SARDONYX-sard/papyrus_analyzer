@@ -13,6 +13,7 @@
 
 use papyrus_intern::Name;
 use papyrus_parser::{SyntaxKind, SyntaxNode, TextRange, TextSize};
+use stdx::num::to_u32;
 
 use super::{def_location, navigation::NavTarget, with_sema};
 use crate::{
@@ -78,15 +79,15 @@ pub fn overrides(ws: &Workspace, file: FileId) -> Vec<Override> {
 /// The nearest function `name` up the `extends` chain of `script`.
 fn base_of(sema: &Sema<'_>, script: Name, name: Name) -> Option<(Name, NavTarget, OverrideKind)> {
     sema.chain(script).skip(1).find_map(|(file, index)| {
-        let i = index.members.iter().position(|m| is_overridable(m) && m.name == name)?;
-        let m = &index.members[i];
+        let mut members = index.members.iter().enumerate();
+        let (i, m) = members.find(|(_, m)| is_overridable(m) && m.name == name)?;
         let kind = if m.kind == MemberKind::Event && m.flags.contains(Flags::NATIVE) {
             OverrideKind::EngineEvent
         } else {
             OverrideKind::Override
         };
         let (target, focus_range, full_range) =
-            def_location(sema, Def::Member { file, index: i as u32 })?;
+            def_location(sema, Def::Member { file, index: to_u32(i) })?;
         Some((index.name?, NavTarget { file: target, focus_range, full_range }, kind))
     })
 }

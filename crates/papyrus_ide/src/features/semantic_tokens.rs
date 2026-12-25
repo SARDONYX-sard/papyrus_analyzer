@@ -48,6 +48,13 @@ pub enum TokenType {
 }
 
 impl TokenType {
+    /// The index in the legend.
+    #[inline]
+    #[expect(clippy::as_conversions, reason = "the only way to the value of a `repr(u32)` enum")]
+    pub const fn to_u32(self) -> u32 {
+        self as u32
+    }
+
     /// All token types in legend order, with their LSP names.
     pub const ALL: [(TokenType, &'static str); 14] = [
         (TokenType::Keyword, "keyword"),
@@ -84,6 +91,12 @@ pub enum TokenModifier {
 }
 
 impl TokenModifier {
+    /// The bit of the modifier in [`SemanticToken::modifiers`].
+    #[expect(clippy::as_conversions, reason = "the only way to the value of a `repr(u32)` enum")]
+    pub const fn bit(self) -> u32 {
+        self as u32
+    }
+
     /// All modifiers in legend order, with their LSP names.
     pub const ALL: [(TokenModifier, &'static str); 5] = [
         (TokenModifier::Declaration, "declaration"),
@@ -132,9 +145,7 @@ pub fn semantic_tokens(
                     continue;
                 }
                 SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT => (TokenType::Comment, 0),
-                SyntaxKind::DOC_COMMENT => {
-                    (TokenType::Comment, TokenModifier::Documentation as u32)
-                }
+                SyntaxKind::DOC_COMMENT => (TokenType::Comment, TokenModifier::Documentation.bit()),
                 SyntaxKind::STRING => (TokenType::String, 0),
                 SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER => (TokenType::Number, 0),
                 k if k.is_primitive_type() => (TokenType::Type, 0),
@@ -183,7 +194,7 @@ fn classify_ident(
     tok: papyrus_parser::SyntaxToken<'_>,
 ) -> Option<(TokenType, u32)> {
     let parent = tok.parent()?;
-    let decl = TokenModifier::Declaration as u32;
+    let decl = TokenModifier::Declaration.bit();
     match parent.kind() {
         SyntaxKind::FLAG => Some((TokenType::Decorator, 0)),
         SyntaxKind::TYPE => Some((TokenType::Class, 0)),
@@ -221,19 +232,19 @@ fn def_class(sema: &Sema<'_>, def: Def) -> (TokenType, u32) {
         Def::LanguageFlag(_) => (TokenType::Keyword, 0),
         Def::Builtin(b, _) => {
             let ty = if b.is_callable() { TokenType::Function } else { TokenType::Property };
-            (ty, TokenModifier::DefaultLibrary as u32)
+            (ty, TokenModifier::DefaultLibrary.bit())
         }
         Def::Member { file, index } => {
             let m = sema.member(file, index);
             let mut mods = 0;
             if m.flags.contains(Flags::GLOBAL) {
-                mods |= TokenModifier::Static as u32;
+                mods |= TokenModifier::Static.bit();
             }
             if m.flags.contains(Flags::NATIVE) {
-                mods |= TokenModifier::DefaultLibrary as u32;
+                mods |= TokenModifier::DefaultLibrary.bit();
             }
             if m.flags.contains(Flags::AUTO_READONLY) {
-                mods |= TokenModifier::Readonly as u32;
+                mods |= TokenModifier::Readonly.bit();
             }
             let ty = match m.kind {
                 MemberKind::Function => TokenType::Function,

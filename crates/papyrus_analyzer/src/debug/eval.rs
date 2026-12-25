@@ -12,6 +12,7 @@ use papyrus_parser::{
     ast::{self, AstNode, Expr, LiteralKind},
 };
 use papyrus_vm::{StackFrame, Value, Vm};
+use stdx::num::to_i32;
 
 /// The value of `text` in `frame` (none: only literals and operators).
 pub(super) fn evaluate(vm: &Vm, frame: Option<&StackFrame>, text: &str) -> Result<Value, String> {
@@ -60,7 +61,7 @@ impl Eval<'_> {
                             || {
                                 format!(
                                     "index {index} is out of range (0-{})",
-                                    items.len() as i32 - 1
+                                    to_i32(items.len()).saturating_sub(1)
                                 )
                             },
                         )
@@ -110,7 +111,7 @@ impl Eval<'_> {
     fn member(&self, receiver: &Value, name: &str) -> Result<Value, String> {
         match receiver {
             Value::Array(items) if name.eq_ignore_ascii_case("length") => {
-                Ok(Value::Int(items.borrow().len() as i32))
+                Ok(Value::Int(to_i32(items.borrow().len())))
             }
             Value::Object(obj) => {
                 let (script, fields) = self.vm.fields(*obj);
@@ -171,8 +172,9 @@ impl Eval<'_> {
                     SyntaxKind::MINUS => x.wrapping_sub(y),
                     SyntaxKind::STAR => x.wrapping_mul(y),
                     _ if y == 0 => return Err("divide by zero".to_owned()),
-                    SyntaxKind::SLASH => x.wrapping_div(y),
-                    _ => x.wrapping_rem(y),
+                    // `i32::MIN / -1` wraps.
+                    SyntaxKind::SLASH => x.checked_div(y).unwrap_or(x),
+                    _ => x.checked_rem(y).unwrap_or(0),
                 })
             }
             _ => return Err("unknown operator".to_owned()),
@@ -186,7 +188,7 @@ fn literal(l: ast::Literal<'_>) -> Result<Value, String> {
     Ok(match l.kind().ok_or("incomplete expression")? {
         LiteralKind::Int => {
             let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                Some(hex) => u32::from_str_radix(hex, 16).map(|v| v as i32).ok(),
+                Some(hex) => u32::from_str_radix(hex, 16).map(u32::cast_signed).ok(),
                 None => text.parse().ok(),
             };
             Value::Int(parsed.ok_or_else(|| format!("invalid number `{text}`"))?)

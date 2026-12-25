@@ -88,16 +88,14 @@ const HIGH_1252: [char; 32] = [
 ];
 
 fn decode_1252(b: u8) -> char {
-    match b {
-        0x80..=0x9F => HIGH_1252[(b - 0x80) as usize],
-        _ => b as char,
-    }
+    let high = b.checked_sub(0x80).and_then(|i| HIGH_1252.get(usize::from(i)));
+    high.copied().unwrap_or(char::from(b))
 }
 
 fn encode_1252(c: char) -> Option<u8> {
-    match c as u32 {
-        0..=0x7F | 0xA0..=0xFF => Some(c as u8),
-        _ => HIGH_1252.iter().position(|&h| h == c).map(|i| 0x80 + i as u8),
+    match u8::try_from(c) {
+        Ok(b @ (0..=0x7F | 0xA0..=0xFF)) => Some(b),
+        _ => (0x80..=0x9F).zip(HIGH_1252).find(|&(_, h)| h == c).map(|(b, _)| b),
     }
 }
 
@@ -109,8 +107,8 @@ pub struct StringId(pub u16);
 impl StringId {
     /// The index as `usize`.
     #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    pub fn index(self) -> usize {
+        usize::from(self.0)
     }
 }
 
@@ -135,7 +133,10 @@ impl GameType {
     /// The value written in the header.
     #[inline]
     pub const fn to_u16(self) -> u16 {
-        self as u16
+        match self {
+            Self::Unknown => 0,
+            Self::Skyrim => 1,
+        }
     }
 }
 
@@ -218,6 +219,13 @@ pub enum OpCode {
 }
 
 impl OpCode {
+    /// The byte of the instruction in a file.
+    #[inline]
+    #[expect(clippy::as_conversions, reason = "the only way to the value of a `repr(u8)` enum")]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
     /// All opcodes, by value.
     pub const ALL: [OpCode; 36] = [
         Self::Nop,
@@ -353,7 +361,7 @@ impl TryFrom<u8> for OpCode {
     type Error = OpcodeError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::ALL.get(value as usize).copied().ok_or(OpcodeError { value })
+        Self::ALL.get(usize::from(value)).copied().ok_or(OpcodeError { value })
     }
 }
 
@@ -382,6 +390,18 @@ pub enum DebugFunctionType {
     Getter = 1,
     /// A property setter.
     Setter = 2,
+}
+
+impl DebugFunctionType {
+    /// The byte written in a file.
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Method => 0,
+            Self::Getter => 1,
+            Self::Setter => 2,
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -661,7 +681,8 @@ impl<'a> PexFile<'a> {
         self.string_table
             .iter()
             .position(|s| s.eq_ignore_ascii_case(text))
-            .map(|i| StringId(i as u16))
+            .and_then(|i| u16::try_from(i).ok())
+            .map(StringId)
     }
 
     /// An object by name, ignoring ASCII case.

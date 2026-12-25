@@ -19,6 +19,7 @@ use std::borrow::Cow;
 
 use papyrus_pex::pex::{FunctionInfo, Instruction, OpCode, StringId, VariableValue};
 use rustc_hash::FxHashMap;
+use stdx::num::{to_i64, to_usize};
 
 use crate::{
     ScriptCx,
@@ -51,9 +52,16 @@ struct Body<'c, 'p> {
 
 /// `::tempN`; `::temporarilyCleared_var` is a property variable.
 fn is_temp(name: &str) -> bool {
-    name.len() > 6
-        && name[..6].eq_ignore_ascii_case("::temp")
-        && name[6..].bytes().all(|b| b.is_ascii_digit())
+    name.split_at_checked(6).is_some_and(|(prefix, number)| {
+        prefix.eq_ignore_ascii_case("::temp")
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// The operand `i` of an instruction; `None` in a file with too few of them.
+fn operand(args: &[VariableValue], i: usize) -> &VariableValue {
+    args.get(i).unwrap_or(&VariableValue::Null)
 }
 
 /// Names and values.
@@ -133,8 +141,10 @@ impl<'p> Body<'_, 'p> {
             return Expr::Name(self.cx.str(prop));
         }
         // The hidden variable of an auto property of a parent script.
-        if name.starts_with("::") && name.ends_with("_var") && name.len() >= 6 {
-            return Expr::Name(sub_text(name, |n| &n[2..n.len() - 4]));
+        if name.strip_prefix("::").is_some_and(|n| n.ends_with("_var")) {
+            return Expr::Name(sub_text(name, |n| {
+                n.strip_prefix("::").and_then(|n| n.strip_suffix("_var")).unwrap_or(n)
+            }));
         }
         // A temporary read without definition (code this decompiler does not
         // understand): keep a valid name.
@@ -148,11 +158,11 @@ impl<'p> Body<'_, 'p> {
     /// they run before what follows.
     fn flush_calls(&mut self, out: &mut Vec<Stmt<'p>>) {
         let mut i = 0;
-        while i < self.pending.len() {
-            if self.pending[i].1.has_call() {
+        while let Some((_, value)) = self.pending.get(i) {
+            if value.has_call() {
                 out.push(Stmt::Expr(self.pending.remove(i).1));
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
     }
@@ -191,10 +201,10 @@ impl<'p> Body<'_, 'p> {
     /// The instruction a jump at `index` goes to.
     fn target(&self, index: usize, inst: &Instruction) -> usize {
         let offset = match inst.args.last() {
-            Some(VariableValue::Integer(o)) => *o as i64,
+            Some(VariableValue::Integer(o)) => i64::from(*o),
             _ => 1,
         };
-        (index as i64 + offset).max(0) as usize
+        to_usize(to_i64(index).saturating_add(offset).max(0))
     }
 
     fn block(&mut self, start: usize, end: usize, out: &mut Vec<Stmt<'p>>, flush: bool) {
@@ -214,9 +224,9 @@ impl<'p> Body<'_, 'p> {
 
     /// The jump closing a loop starting at `i`: the last `JMP` back to it.
     fn loop_end(&self, i: usize, end: usize) -> Option<usize> {
-        (i + 1..end).rev().find(|&j| {
-            let inst = &self.insts[j];
-            inst.opcode == OpCode::Jmp && self.target(j, inst) == i
+        (i.saturating_add(1)..end).rev().find(|&j| {
+            (self.insts.get(j))
+                .is_some_and(|inst| inst.opcode == OpCode::Jmp && self.target(j, inst) == i)
         })
     }
 
@@ -224,47 +234,49 @@ impl<'p> Body<'_, 'p> {
         self.flush_calls(out);
         let mut k = start;
         // The code computing the condition, up to the jump out of the loop.
+        let mut exit = None;
         while k < back {
-            let inst = &self.insts[k];
-            if matches!(inst.opcode, OpCode::JmpF | OpCode::JmpT) && self.target(k, inst) > back {
+            exit = self.insts.get(k).filter(|inst| {
+                matches!(inst.opcode, OpCode::JmpF | OpCode::JmpT) && self.target(k, inst) > back
+            });
+            if exit.is_some() {
                 break;
             }
             k = self.step(k, back, out);
         }
-        if k >= back {
+        let Some(inst) = exit else {
             // An endless loop: `While True`.
             let mut body = Vec::new();
             self.block(start, back, &mut body, true);
             out.push(Stmt::While(Expr::Bool(true), body));
-            return back + 1;
-        }
-        let inst = &self.insts[k];
-        let cond = self.take(&inst.args[0]);
+            return back.saturating_add(1);
+        };
+        let cond = self.take(operand(&inst.args, 0));
         let cond = if inst.opcode == OpCode::JmpT { not(cond) } else { cond };
         let mut body = Vec::new();
-        self.block(k + 1, back, &mut body, true);
+        self.block(k.saturating_add(1), back, &mut body, true);
         out.push(Stmt::While(cond, body));
-        back + 1
+        back.saturating_add(1)
     }
 
     /// Decompiles the instruction at `i`, or the construct starting there,
     /// and returns the index of the next one.
     fn step(&mut self, i: usize, end: usize, out: &mut Vec<Stmt<'p>>) -> usize {
-        let inst = &self.insts[i];
+        let Some(inst) = self.insts.get(i) else { return i.saturating_add(1) };
         match inst.opcode {
             OpCode::Cast => match self.logical(i, end, out) {
                 Some(next) => next,
                 None => {
                     self.simple(inst, out);
-                    i + 1
+                    i.saturating_add(1)
                 }
             },
             OpCode::JmpF | OpCode::JmpT => self.if_stmt(i, end, out),
             // Jumps to the next instruction, or that no construct explains.
-            OpCode::Jmp => i + 1,
+            OpCode::Jmp => i.saturating_add(1),
             _ => {
                 self.simple(inst, out);
-                i + 1
+                i.saturating_add(1)
             }
         }
     }
@@ -272,41 +284,46 @@ impl<'p> Body<'_, 'p> {
     /// `CAST r, a; JMPF r, end; ...; CAST r, b; end:` is `a && b` (`||` with
     /// `JMPT`).
     fn logical(&mut self, i: usize, end: usize, out: &mut Vec<Stmt<'p>>) -> Option<usize> {
-        let cast = &self.insts[i];
-        let jump = self.insts.get(i + 1)?;
-        let r = self.ident(&cast.args[0])?;
-        if !matches!(jump.opcode, OpCode::JmpF | OpCode::JmpT) || !self.is_ident(&jump.args[0], r) {
+        let cast = self.insts.get(i)?;
+        let jump = self.insts.get(i.saturating_add(1))?;
+        let r = self.ident(operand(&cast.args, 0))?;
+        if !matches!(jump.opcode, OpCode::JmpF | OpCode::JmpT)
+            || !self.is_ident(operand(&jump.args, 0), r)
+        {
             return None;
         }
-        let after = self.target(i + 1, jump);
-        if after <= i + 2 || after > end {
+        let after = self.target(i.saturating_add(1), jump);
+        if after <= i.saturating_add(2) || after > end {
             return None;
         }
-        let last = &self.insts[after - 1];
-        if last.opcode != OpCode::Cast || !self.is_ident(&last.args[0], r) {
+        let last = self.insts.get(after.saturating_sub(1))?;
+        if last.opcode != OpCode::Cast || !self.is_ident(operand(&last.args, 0), r) {
             return None;
         }
-        let a = self.take(&cast.args[1]);
-        self.block(i + 2, after - 1, out, false);
-        let b = self.take(&last.args[1]);
+        let a = self.take(operand(&cast.args, 1));
+        self.block(i.saturating_add(2), after.saturating_sub(1), out, false);
+        let b = self.take(operand(&last.args, 1));
         let op = if jump.opcode == OpCode::JmpF { BinOp::And } else { BinOp::Or };
-        self.define(&cast.args[0], Expr::Binary(op, Box::new(a), Box::new(b)), out);
+        self.define(operand(&cast.args, 0), Expr::Binary(op, Box::new(a), Box::new(b)), out);
         Some(after)
     }
 
     fn if_stmt(&mut self, i: usize, end: usize, out: &mut Vec<Stmt<'p>>) -> usize {
-        let inst = &self.insts[i];
-        let cond = self.take(&inst.args[0]);
+        let Some(inst) = self.insts.get(i) else { return i.saturating_add(1) };
+        let cond = self.take(operand(&inst.args, 0));
         let cond = if inst.opcode == OpCode::JmpT { not(cond) } else { cond };
         self.flush_calls(out);
-        let next = self.target(i, inst).clamp(i + 1, end);
+        let next = self.target(i, inst).clamp(i.saturating_add(1), end);
         // `JMP end` closing the `then` part when there is an `Else`.
-        let else_end = (next >= i + 2)
-            .then(|| (next - 1, &self.insts[next - 1]))
-            .filter(|(j, last)| last.opcode == OpCode::Jmp && self.target(*j, last) > next)
-            .map(|(j, last)| self.target(j, last).min(end));
+        let last = next.saturating_sub(1);
+        let else_end = (self.insts.get(last))
+            .filter(|inst| last > i && inst.opcode == OpCode::Jmp)
+            .map(|inst| self.target(last, inst))
+            .filter(|&target| target > next)
+            .map(|target| target.min(end));
         let mut then = Vec::new();
-        self.block(i + 1, if else_end.is_some() { next - 1 } else { next }, &mut then, true);
+        let then_end = if else_end.is_some() { last } else { next };
+        self.block(i.saturating_add(1), then_end, &mut then, true);
         let mut branches = vec![(cond, then)];
         let mut else_branch = None;
         if let Some(e) = else_end {
@@ -349,39 +366,39 @@ impl<'p> Body<'_, 'p> {
                     CmpGt => BinOp::Gt,
                     _ => BinOp::Ge,
                 };
-                let l = self.take(&a[1]);
-                let r = self.take(&a[2]);
+                let l = self.take(operand(a, 1));
+                let r = self.take(operand(a, 2));
                 // When both operands were converted, the conversion decides
                 // the operation (`(i as Float) / j`): keep one explicit.
                 let l = match (l, &r) {
                     (Expr::Implicit(e, ty), Expr::Implicit(..)) => Expr::Cast(e, ty),
                     (l, _) => l,
                 };
-                self.define(&a[0], Expr::Binary(op, Box::new(l), Box::new(r)), out);
+                self.define(operand(a, 0), Expr::Binary(op, Box::new(l), Box::new(r)), out);
             }
             Not => {
-                let e = match self.take(&a[1]) {
+                let e = match self.take(operand(a, 1)) {
                     Expr::Binary(BinOp::Eq, l, r) => Expr::Binary(BinOp::Ne, l, r),
                     e => not(e),
                 };
-                self.define(&a[0], e, out);
+                self.define(operand(a, 0), e, out);
             }
             INeg | FNeg => {
-                let e = match self.take(&a[1]) {
+                let e = match self.take(operand(a, 1)) {
                     Expr::Int(i) => Expr::Int(i.wrapping_neg()),
                     Expr::Float(f) => Expr::Float(-f),
                     e => Expr::Neg(Box::new(e)),
                 };
-                self.define(&a[0], e, out);
+                self.define(operand(a, 0), e, out);
             }
             Assign => {
-                let v = self.take(&a[1]);
-                self.define(&a[0], v, out);
+                let v = self.take(operand(a, 1));
+                self.define(operand(a, 0), v, out);
             }
             Cast => {
-                let to = self.ident(&a[0]).and_then(|d| self.declared_type(d));
-                let from = self.type_of(&a[1]);
-                let v = self.take(&a[1]);
+                let to = self.ident(operand(a, 0)).and_then(|d| self.declared_type(d));
+                let from = self.type_of(operand(a, 1));
+                let v = self.take(operand(a, 1));
                 let e = match (to, from) {
                     (_, Some(f)) if f.eq_ignore_ascii_case("None") => v,
                     // `x as T` of an object already of type `T` is explicit.
@@ -397,80 +414,88 @@ impl<'p> Body<'_, 'p> {
                     (Some(t), _) => Expr::Cast(Box::new(v), t),
                     (None, _) => v,
                 };
-                self.define(&a[0], e, out);
+                self.define(operand(a, 0), e, out);
             }
             CallMethod => {
-                let recv = match self.take(&a[1]) {
+                let recv = match self.take(operand(a, 1)) {
                     Expr::SelfRef => None,
                     r => Some(Box::new(r)),
                 };
                 let args = self.call_args(a, 4);
-                let name = self.ident_text(&a[0]);
+                let name = self.ident_text(operand(a, 0));
                 let name = if name.eq_ignore_ascii_case("GotoState") {
                     Cow::Borrowed("GoToState")
                 } else {
                     name
                 };
-                self.define(&a[2], Expr::Call(recv, name, args), out);
+                self.define(operand(a, 2), Expr::Call(recv, name, args), out);
             }
             CallParent => {
                 let args = self.call_args(a, 3);
-                let name = self.ident_text(&a[0]);
-                self.define(&a[1], Expr::Call(Some(Box::new(Expr::ParentRef)), name, args), out);
+                let name = self.ident_text(operand(a, 0));
+                self.define(
+                    operand(a, 1),
+                    Expr::Call(Some(Box::new(Expr::ParentRef)), name, args),
+                    out,
+                );
             }
             CallStatic => {
-                let script = self.ident_text(&a[0]);
+                let script = self.ident_text(operand(a, 0));
                 let args = self.call_args(a, 4);
-                let name = self.ident_text(&a[1]);
+                let name = self.ident_text(operand(a, 1));
                 // Functions of the script itself are called without it.
                 let recv = (!script.eq_ignore_ascii_case(&self.cx.script))
                     .then(|| Box::new(Expr::Name(script)));
-                self.define(&a[2], Expr::Call(recv, name, args), out);
+                self.define(operand(a, 2), Expr::Call(recv, name, args), out);
             }
             Ret => {
-                let v = match &a[0] {
+                let v = match operand(a, 0) {
                     VariableValue::Null => None,
                     v => Some(self.take(v)),
                 };
                 self.emit(Stmt::Return(v), out);
             }
             PropGet => {
-                let recv = self.take(&a[1]);
-                let name = self.ident_text(&a[0]);
-                self.define(&a[2], field(recv, name), out);
+                let recv = self.take(operand(a, 1));
+                let name = self.ident_text(operand(a, 0));
+                self.define(operand(a, 2), field(recv, name), out);
             }
             PropSet => {
-                let recv = self.take(&a[1]);
-                let v = self.take(&a[2]);
-                let name = self.ident_text(&a[0]);
+                let recv = self.take(operand(a, 1));
+                let v = self.take(operand(a, 2));
+                let name = self.ident_text(operand(a, 0));
                 self.emit(Stmt::Assign(field(recv, name), v), out);
             }
             ArrayCreate => {
-                let ty = self.ident(&a[0]).and_then(|d| self.declared_type(d));
+                let ty = self.ident(operand(a, 0)).and_then(|d| self.declared_type(d));
                 let elem =
                     sub_text(ty.unwrap_or(Cow::Borrowed("Int")), |t| t.trim_end_matches("[]"));
-                let size = self.take(&a[1]);
-                self.define(&a[0], Expr::New(elem, Box::new(size)), out);
+                let size = self.take(operand(a, 1));
+                self.define(operand(a, 0), Expr::New(elem, Box::new(size)), out);
             }
             ArrayLength => {
-                let arr = self.take(&a[1]);
-                self.define(&a[0], Expr::Field(Box::new(arr), Cow::Borrowed("Length")), out);
+                let arr = self.take(operand(a, 1));
+                self.define(
+                    operand(a, 0),
+                    Expr::Field(Box::new(arr), Cow::Borrowed("Length")),
+                    out,
+                );
             }
             ArrayGetElement => {
-                let arr = self.take(&a[1]);
-                let i = self.take(&a[2]);
-                self.define(&a[0], Expr::Index(Box::new(arr), Box::new(i)), out);
+                let arr = self.take(operand(a, 1));
+                let i = self.take(operand(a, 2));
+                self.define(operand(a, 0), Expr::Index(Box::new(arr), Box::new(i)), out);
             }
             ArraySetElement => {
-                let arr = self.take(&a[0]);
-                let i = self.take(&a[1]);
-                let v = self.take(&a[2]);
+                let arr = self.take(operand(a, 0));
+                let i = self.take(operand(a, 1));
+                let v = self.take(operand(a, 2));
                 self.emit(Stmt::Assign(Expr::Index(Box::new(arr), Box::new(i)), v), out);
             }
             ArrayFindElement | ArrayRFindElement => {
-                let arr = self.take(&a[0]);
-                let value = self.take(&a[2]);
-                let start = self.take(&a[3]);
+                let arr = self.take(operand(a, 0));
+                let value = self.take(operand(a, 2));
+                let start = self.take(operand(a, 3));
                 let (name, default) =
                     if inst.opcode == ArrayFindElement { ("Find", 0) } else { ("RFind", -1) };
                 // The start index is left out when it is the default one.
@@ -479,7 +504,7 @@ impl<'p> Body<'_, 'p> {
                     args.push(start);
                 }
                 let call = Expr::Call(Some(Box::new(arr)), Cow::Borrowed(name), args);
-                self.define(&a[1], call, out);
+                self.define(operand(a, 1), call, out);
             }
         }
     }
@@ -532,12 +557,13 @@ fn declare_locals<'p>(cx: &ScriptCx<'p>, info: &FunctionInfo, stmts: &mut Vec<St
 
 /// Declares `name` in `stmts`; `false` when no statement uses it.
 fn place<'p>(stmts: &mut Vec<Stmt<'p>>, name: &Text<'p>, ty: &Text<'p>) -> bool {
-    let mut users = (0..stmts.len()).filter(|&i| stmts[i].uses(name));
+    let mut users = (stmts.iter().enumerate()).filter(|(_, s)| s.uses(name)).map(|(i, _)| i);
     let Some(first) = users.next() else { return false };
     let only_user = users.next().is_none();
+    let Some(stmt) = stmts.get_mut(first) else { return false };
     if only_user {
         // Used in one nested block only: declare it there.
-        let placed = match &mut stmts[first] {
+        let placed = match stmt {
             Stmt::If(branches, else_branch) => {
                 let cond_use = branches.iter().any(|(c, _)| c.uses(name));
                 !cond_use && {
@@ -560,14 +586,14 @@ fn place<'p>(stmts: &mut Vec<Stmt<'p>>, name: &Text<'p>, ty: &Text<'p>) -> bool 
         }
     }
     // At the first use: `Type name = value` when it assigns the variable.
-    let init = match &stmts[first] {
+    let init = match stmt {
         Stmt::Assign(Expr::Name(n), value) if n.eq_ignore_ascii_case(name) && !value.uses(name) => {
             Some(value.clone())
         }
         _ => None,
     };
     match init {
-        Some(value) => stmts[first] = Stmt::Local(ty.clone(), name.clone(), Some(value)),
+        Some(value) => *stmt = Stmt::Local(ty.clone(), name.clone(), Some(value)),
         None => stmts.insert(first, Stmt::Local(ty.clone(), name.clone(), None)),
     }
     true

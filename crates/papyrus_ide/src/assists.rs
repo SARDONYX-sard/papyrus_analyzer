@@ -26,6 +26,8 @@ use papyrus_parser::{
     ast::{self, AstNode},
     attrs::{fragments, touches_fragment},
 };
+use stdx::num::to_u32;
+use stdx::text::{line_start, next_line};
 
 use crate::{FileId, Workspace, features::with_sema, sema::Sema};
 
@@ -183,19 +185,24 @@ pub fn negate(ctx: &AssistCtx<'_>, expr: ast::Expr<'_>) -> String {
 
 /// The whole lines of `range`, line break included, to delete statements.
 pub fn line_range(text: &str, range: TextRange) -> TextRange {
-    let start = text[..usize::from(range.start())].rfind('\n').map_or(0, |i| i + 1);
-    let end = text[usize::from(range.end())..]
-        .find('\n')
-        .map_or(text.len(), |i| usize::from(range.end()) + i + 1);
-    TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32))
+    let start = line_start(text, usize::from(range.start()));
+    let end = next_line(text, usize::from(range.end()));
+    TextRange::new(TextSize::new(to_u32(start)), TextSize::new(to_u32(end)))
 }
 
 /// Helpers to test assists, here and in other crates.
 #[doc(hidden)]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_in_result,
+    reason = "tests fail by panicking"
+)]
 pub mod test_utils {
     use std::{path::PathBuf, sync::Arc};
 
     use papyrus_parser::{TextRange, TextSize};
+    use stdx::num::to_u32;
 
     use super::{AssistCtx, Handler};
     use crate::{Workspace, features::with_sema};
@@ -218,9 +225,9 @@ pub mod test_utils {
         let (text, range) = match text.find("$0") {
             Some(second) => (
                 text.replacen("$0", "", 1),
-                TextRange::new(TextSize::new(first as u32), TextSize::new(second as u32)),
+                TextRange::new(TextSize::new(to_u32(first)), TextSize::new(to_u32(second))),
             ),
-            None => (text, TextRange::empty(TextSize::new(first as u32))),
+            None => (text, TextRange::empty(TextSize::new(to_u32(first)))),
         };
         let mut ws = Workspace::new();
         for (name, other) in others {

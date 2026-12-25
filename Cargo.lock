@@ -430,6 +430,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "stdx",
  "tikv-jemallocator",
 ]
 
@@ -460,6 +461,7 @@ dependencies = [
  "papyrus_ide",
  "papyrus_pex",
  "rustc-hash",
+ "stdx",
 ]
 
 [[package]]
@@ -469,6 +471,7 @@ dependencies = [
  "expect-test",
  "papyrus_lexer",
  "papyrus_parser",
+ "stdx",
 ]
 
 [[package]]
@@ -479,6 +482,7 @@ dependencies = [
  "papyrus_lexer",
  "papyrus_parser",
  "rustc-hash",
+ "stdx",
 ]
 
 [[package]]
@@ -494,6 +498,7 @@ version = "0.0.0"
 dependencies = [
  "expect-test",
  "memchr",
+ "stdx",
 ]
 
 [[package]]
@@ -514,6 +519,7 @@ version = "0.0.0"
 dependencies = [
  "expect-test",
  "papyrus_lexer",
+ "stdx",
  "text-size",
 ]
 
@@ -545,6 +551,7 @@ dependencies = [
  "papyrus_ide",
  "papyrus_pex",
  "rustc-hash",
+ "stdx",
 ]
 
 [[package]]

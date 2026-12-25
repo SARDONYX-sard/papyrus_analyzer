@@ -18,6 +18,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxToken, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use crate::{
     FileId,
@@ -98,7 +99,7 @@ pub fn state_ref<'a>(sema: &Sema<'a>, token: SyntaxToken<'a>) -> Option<StateRef
     if name.contains('\\') {
         return None;
     }
-    let start = token.text_range().start() + TextSize::new(1);
+    let start = token.text_range().start().checked_add(TextSize::new(1))?;
     let name_range = TextRange::at(start, TextSize::of(name));
     Some(StateRef { token, name, name_range, script, on_self, usage })
 }
@@ -124,7 +125,7 @@ pub struct StateDecl {
 
 fn states_of(file: FileId, index: &ScriptIndex, in_child: bool) -> impl Iterator<Item = StateDecl> {
     let states = index.members.iter().enumerate().filter(|(_, m)| m.kind == MemberKind::State);
-    states.map(move |(i, m)| StateDecl { name: m.name, file, index: i as u32, in_child })
+    states.map(move |(i, m)| StateDecl { name: m.name, file, index: to_u32(i), in_child })
 }
 
 /// The states an object of `script` may go to: of the script and its parents,
@@ -188,7 +189,7 @@ pub(crate) fn state_def_at(sema: &Sema<'_>, offset: TextSize) -> Option<(TextRan
     let name = Name::new(state.name);
     let own = sema.chain(state.script).find_map(|(file, index)| {
         let i = index.find(name, |m| m.kind == MemberKind::State)?;
-        Some(Def::Member { file, index: i as u32 })
+        Some(Def::Member { file, index: to_u32(i) })
     });
     let def = own.or_else(|| {
         let decl = candidates_named(sema, &state).into_iter().next()?;

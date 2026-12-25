@@ -31,27 +31,32 @@ struct Reader<'a> {
 /// Primitive values.
 impl<'a> Reader<'a> {
     fn offset(&self) -> usize {
-        self.original.len() - self.remaining.len()
+        self.original.len().saturating_sub(self.remaining.len())
+    }
+
+    /// `expected` more bytes are not there.
+    fn eof(&self, expected: usize) -> Error {
+        Error::UnexpectedEof { offset: self.offset(), expected, remaining: self.remaining.len() }
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
         let Some((head, tail)) = self.remaining.split_at_checked(len) else {
-            return Err(Error::UnexpectedEof {
-                offset: self.offset(),
-                expected: len,
-                remaining: self.remaining.len(),
-            });
+            return Err(self.eof(len));
         };
         self.remaining = tail;
         Ok(head)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        Ok(self.take(N)?.try_into().expect("N bytes"))
+        let Some((head, tail)) = self.remaining.split_first_chunk() else {
+            return Err(self.eof(N));
+        };
+        self.remaining = tail;
+        Ok(*head)
     }
 
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        Ok(u8::from_be_bytes(self.array()?))
     }
 
     fn u16(&mut self) -> Result<u16, Error> {
@@ -77,7 +82,7 @@ impl<'a> Reader<'a> {
     /// A string of the header or of the string table: u16 length, then the
     /// bytes, borrowed from the input.
     fn string(&mut self) -> Result<PexStr<'a>, Error> {
-        let len = self.u16()? as usize;
+        let len = usize::from(self.u16()?);
         Ok(PexStr(Cow::Borrowed(self.take(len)?)))
     }
 
@@ -91,7 +96,7 @@ impl<'a> Reader<'a> {
         &mut self,
         mut read: impl FnMut(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        let len = self.u16()? as usize;
+        let len = usize::from(self.u16()?);
         (0..len).map(|_| read(self)).collect()
     }
 
@@ -129,7 +134,7 @@ impl Reader<'_> {
         let offset = self.offset();
         let opcode = OpCode::try_from(self.u8()?)
             .map_err(|source| Error::InvalidOpCode { offset, source })?;
-        let mut args = Vec::with_capacity(opcode.argument_count() + 1);
+        let mut args = Vec::with_capacity(opcode.argument_count().saturating_add(1));
         for _ in 0..opcode.argument_count() {
             args.push(self.value()?);
         }

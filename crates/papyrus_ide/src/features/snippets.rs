@@ -67,10 +67,10 @@ fn parse(file: &'static str) -> Option<Snippet> {
     let mut description = "";
     let mut prefix = None;
     let mut context = None;
-    let mut body_start = 0;
+    let mut body_start = 0_usize;
     for line in file.split_inclusive('\n') {
         let Some(comment) = line.strip_prefix(';') else { break };
-        body_start += line.len();
+        body_start = body_start.saturating_add(line.len());
         let comment = comment.trim();
         if let Some(p) = comment.strip_prefix("prefix:") {
             prefix = Some(p.trim());
@@ -99,14 +99,14 @@ pub(crate) fn snippets(context: SnippetContext) -> impl Iterator<Item = Snippet>
 pub(crate) fn preview(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i + 1..];
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        rest = after;
         if let Some(inner) = rest.strip_prefix('{')
-            && let Some(end) = inner.find('}')
+            && let Some((placeholder, after)) = inner.split_once('}')
         {
-            out.push_str(inner[..end].split_once(':').map_or("", |(_, v)| v));
-            rest = &inner[end + 1..];
+            out.push_str(placeholder.split_once(':').map_or("", |(_, v)| v));
+            rest = after;
         } else {
             rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
         }

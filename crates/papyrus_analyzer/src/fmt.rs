@@ -50,11 +50,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
         .map(|(path, src)| format_file(path, src.as_ref().map_err(Clone::clone)?, check))
         .collect();
     let mut failed = false;
-    let mut changed = 0;
+    let mut changed = 0_usize;
     for (script, result) in scripts.iter().zip(results) {
         match result {
             Ok(true) => {
-                changed += 1;
+                changed = changed.saturating_add(1);
                 if check {
                     println!("{}", script.display());
                     failed = true;
@@ -102,7 +102,7 @@ fn format_file(path: &Path, src: &Source, check: bool) -> Result<bool, String> {
         return Ok(false);
     }
     if !check {
-        let mut out = Vec::with_capacity(formatted.len() + 3);
+        let mut out = Vec::with_capacity(formatted.len().saturating_add(3));
         if src.bom {
             out.extend_from_slice(b"\xEF\xBB\xBF");
         }
@@ -133,7 +133,9 @@ pub(crate) fn workspace_with_imports(scripts: &[PathBuf]) -> (Workspace, Vec<Pat
             ),
             Err(errors) => {
                 // Formatting still works, names of other scripts are kept.
-                eprintln!("{}: {}", m.display(), errors[0].message);
+                if let Some(first) = errors.first() {
+                    eprintln!("{}: {}", m.display(), first.message);
+                }
                 (Vec::new(), Vec::new())
             }
         },

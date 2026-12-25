@@ -208,7 +208,7 @@ pub(crate) fn find_markdown(paths: &[PathBuf], root: &Path) -> Vec<DocTest> {
         let shown =
             path.strip_prefix(root).unwrap_or(path).display().to_string().replace('\\', "/");
         for example in examples(&text.replace("\r\n", "\n")) {
-            let line = example.line + 1;
+            let line = example.line.saturating_add(1);
             out.push(DocTest {
                 name: format!("{shown} (line {line})"),
                 path: path.clone(),
@@ -235,7 +235,8 @@ pub(crate) fn find_in(path: &Path, text: &str) -> Vec<DocTest> {
         let lines = papyrus_ide::index::doc_comment_lines(text, ranges);
         let markdown: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
         for example in examples(&markdown.join("\n")) {
-            let line = lines[example.line].0 + 1;
+            let Some((line, _)) = lines.get(example.line) else { continue };
+            let line = line.saturating_add(1);
             out.push(DocTest {
                 // Like `cargo test`: `src/lib.rs - foo (line 5)`.
                 name: format!("{what} (line {line})"),

@@ -21,6 +21,7 @@
 use std::rc::Rc;
 
 use crate::{ObjId, Value, Vm};
+use stdx::num::{f32_to_i32, i32_to_f32, to_i32, to_usize, wrap_i32};
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or_default()
@@ -119,7 +120,7 @@ fn register_asserts(vm: &mut Vm) {
     }
     vm.register_native(S, "CallCount", |vm, _, args| {
         let native = text(vm, args, 0);
-        Value::Int(vm.count_calls(&native, None) as i32)
+        Value::Int(to_i32(vm.count_calls(&native, None)))
     });
     vm.register_native(S, "AssertCalled", |vm, _, args| {
         let native = text(vm, args, 0);
@@ -146,7 +147,7 @@ fn assert_called(
     times: i32,
     message: &Value,
 ) -> Value {
-    let count = vm.count_calls(native, on) as i32;
+    let count = to_i32(vm.count_calls(native, on));
     let ok = if times < 0 { count > 0 } else { count == times };
     if ok {
         return Value::None;
@@ -192,7 +193,7 @@ fn register_mod_events(vm: &mut Vm) {
     vm.register_native(M, "Create", |vm, _, args| {
         let event = text(vm, args, 0);
         vm.mod_events.push(Some((event, Vec::new())));
-        Value::Int(vm.mod_events.len() as i32)
+        Value::Int(to_i32(vm.mod_events.len()))
     });
     for name in ["PushBool", "PushInt", "PushFloat", "PushString", "PushForm"] {
         vm.register_native(M, name, |vm, _, args| {
@@ -250,10 +251,10 @@ pub(crate) fn register_builtins(vm: &mut Vm) {
     vm.register_native("Math", "aCos", float(|x| x.acos().to_degrees()));
     vm.register_native("Math", "aTan", float(|x| x.atan().to_degrees()));
     vm.register_native("Math", "Floor", |_, _, args| {
-        Value::Int(arg(args, 0).as_float().floor() as i32)
+        Value::Int(f32_to_i32(arg(args, 0).as_float().floor()))
     });
     vm.register_native("Math", "Ceiling", |_, _, args| {
-        Value::Int(arg(args, 0).as_float().ceil() as i32)
+        Value::Int(f32_to_i32(arg(args, 0).as_float().ceil()))
     });
     vm.register_native("Math", "Pow", |_, _, args| {
         Value::Float(arg(args, 0).as_float().powf(arg(args, 1).as_float()))
@@ -261,12 +262,14 @@ pub(crate) fn register_builtins(vm: &mut Vm) {
 
     vm.register_native("Utility", "RandomInt", |vm, _, args| {
         let (lo, hi) = (arg(args, 0).as_int(), arg(args, 1).as_int());
-        let span = (i64::from(hi) - i64::from(lo) + 1).max(1) as u64;
-        Value::Int((i64::from(lo) + (random(vm) % span) as i64) as i32)
+        let span = i64::from(hi).saturating_sub(i64::from(lo)).saturating_add(1).max(1);
+        let offset = random(vm).checked_rem(span.cast_unsigned()).unwrap_or_default();
+        Value::Int(wrap_i32(i64::from(lo).saturating_add(offset.cast_signed())))
     });
     vm.register_native("Utility", "RandomFloat", |vm, _, args| {
         let (lo, hi) = (arg(args, 0).as_float(), arg(args, 1).as_float());
-        let unit = (random(vm) >> 40) as f32 / (1u64 << 24) as f32;
+        // 24 bits, all that fit in a `Float`, over 2^24.
+        let unit = i32_to_f32(wrap_i32((random(vm) >> 40).cast_signed())) / 16_777_216.0;
         Value::Float(lo + (hi - lo) * unit)
     });
     vm.register_native("Utility", "Wait", |vm, _, args| wait(vm, arg(args, 0).as_float()));
@@ -304,20 +307,23 @@ pub(crate) fn register_builtins(vm: &mut Vm) {
     });
 
     vm.register_native("StringUtil", "GetLength", |vm, _, args| {
-        Value::Int(text(vm, args, 0).chars().count() as i32)
+        Value::Int(to_i32(text(vm, args, 0).chars().count()))
     });
     vm.register_native("StringUtil", "Substring", |vm, _, args| {
-        let s: Vec<char> = text(vm, args, 0).chars().collect();
-        let start = arg(args, 1).as_int().clamp(0, s.len() as i32) as usize;
+        let start = to_usize(arg(args, 1).as_int().max(0));
         let len = arg(args, 2).as_int();
-        let end = if len <= 0 { s.len() } else { (start + len as usize).min(s.len()) };
-        Value::Str(Rc::from(s[start..end].iter().collect::<String>()))
+        let len = if len <= 0 { usize::MAX } else { to_usize(len) };
+        let s: String = text(vm, args, 0).chars().skip(start).take(len).collect();
+        Value::Str(Rc::from(s))
     });
     vm.register_native("StringUtil", "Find", |vm, _, args| {
         let (s, needle) =
             (text(vm, args, 0).to_ascii_lowercase(), text(vm, args, 1).to_ascii_lowercase());
-        let start = arg(args, 2).as_int().max(0) as usize;
-        let found = s.get(start..).and_then(|rest| rest.find(&needle)).map(|i| (i + start) as i32);
+        let start = to_usize(arg(args, 2).as_int().max(0));
+        let found = s
+            .get(start..)
+            .and_then(|rest| rest.find(&needle))
+            .map(|i| to_i32(i.saturating_add(start)));
         Value::Int(found.unwrap_or(-1))
     });
 }

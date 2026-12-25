@@ -9,6 +9,7 @@ use std::{
 use annotate_snippets::Renderer;
 use papyrus_ide::{FileId, Workspace};
 use rayon::prelude::*;
+use stdx::num::to_u64;
 
 use super::{
     Args, AsmMode, DiagnosticFormat,
@@ -38,11 +39,11 @@ pub(super) fn compile_all(
     // reports.
     let reports: Vec<Report> =
         jobs.par_iter().map(|&(path, file)| cx.compile(path, file)).collect();
-    let mut failed = 0;
+    let mut failed = 0_usize;
     for report in reports {
         print!("{}", report.stdout);
         eprint!("{}", report.stderr);
-        failed += usize::from(report.failed);
+        failed = failed.saturating_add(usize::from(report.failed));
     }
     failed
 }
@@ -145,7 +146,9 @@ fn write_outputs(
 /// of two builds are the same, dates included.
 fn set_file_time(path: &Path, args: &Args) -> Result<(), String> {
     let Some(secs) = args.options.header.time else { return Ok(()) };
-    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64);
+    let time = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(to_u64(secs.max(0))))
+        .ok_or_else(|| format!("{}: the time {secs} is out of range", path.display()))?;
     std::fs::File::options()
         .write(true)
         .open(path)

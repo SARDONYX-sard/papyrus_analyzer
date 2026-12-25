@@ -20,6 +20,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
 
 use crate::{
     FileId,
@@ -66,7 +67,7 @@ pub(crate) fn flag_def(sema: &Sema<'_>, tok: SyntaxToken<'_>) -> Option<Def> {
     if tok.kind() == SyntaxKind::IDENT {
         let table = sema.ws.flag_table_of(sema.file);
         let (i, _) = sema.ws.flag_table(table).get(tok.text())?;
-        Some(Def::Flag(table, i as u32))
+        Some(Def::Flag(table, to_u32(i)))
     } else {
         Some(Def::LanguageFlag(tok.kind()))
     }
@@ -115,7 +116,7 @@ pub(crate) fn decl_def(sema: &Sema<'_>, name: SyntaxNode<'_>) -> Option<Def> {
         }
         _ => {
             let index = sema.index.members.iter().position(|m| m.name_range == range)?;
-            Some(Def::Member { file: sema.file, index: index as u32 })
+            Some(Def::Member { file: sema.file, index: to_u32(index) })
         }
     }
 }
@@ -198,7 +199,7 @@ pub(crate) fn def_info(sema: &Sema<'_>, def: Def) -> DefInfo {
         Def::Param { file, member, param } => {
             let m = sema.member(file, member);
             let mut signature = String::new();
-            crate::index::render_param(&mut signature, &m.params[param as usize]);
+            crate::index::render_param(&mut signature, m.param(param));
             DefInfo {
                 signature,
                 path: None,
@@ -225,7 +226,14 @@ pub(crate) fn def_info(sema: &Sema<'_>, def: Def) -> DefInfo {
         },
         Def::Flag(table, i) => {
             let flags = sema.ws.flag_table(table);
-            let def = &flags.defs[i as usize];
+            let Some(def) = flags.defs.get(to_usize(i)) else {
+                return DefInfo {
+                    signature: String::new(),
+                    path: None,
+                    container: None,
+                    docs: String::new(),
+                };
+            };
             DefInfo {
                 signature: def.signature(),
                 path: None,
@@ -277,7 +285,7 @@ pub(crate) fn def_location(sema: &Sema<'_>, def: Def) -> Option<(NavFile, TextRa
             let flags = sema.ws.flag_table(table);
             // The built-in defaults have no file to jump to.
             flags.path.as_ref()?;
-            let def = flags.defs.get(i as usize)?;
+            let def = flags.defs.get(to_usize(i))?;
             Some((NavFile::Flags(table), def.name_range, def.full_range))
         }
         Def::Builtin(..) | Def::LanguageFlag(_) => None,

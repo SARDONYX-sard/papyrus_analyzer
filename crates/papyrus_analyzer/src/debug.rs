@@ -21,6 +21,7 @@ use crossbeam_channel::Receiver;
 use papyrus_vm::{Debugger, ObjId, Value, Vm, VmError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value as Json, json};
+use stdx::num::{to_u32, to_usize};
 
 use crate::run;
 
@@ -63,6 +64,16 @@ fn read_messages(tx: crossbeam_channel::Sender<Json>) {
     }
 }
 
+/// The value at `path` in a message; `null` when there is none.
+fn field<'a>(json: &'a Json, path: &[&str]) -> &'a Json {
+    path.iter().try_fold(json, |json, key| json.get(key)).unwrap_or(&Json::Null)
+}
+
+/// The command of a request.
+fn command(req: &Json) -> &str {
+    field(req, &["command"]).as_str().unwrap_or_default()
+}
+
 /// Writes the messages to the client.
 struct Client {
     seq: i64,
@@ -70,8 +81,10 @@ struct Client {
 
 impl Client {
     fn send(&mut self, mut msg: Json) {
-        self.seq += 1;
-        msg["seq"] = json!(self.seq);
+        self.seq = self.seq.saturating_add(1);
+        if let Some(msg) = msg.as_object_mut() {
+            msg.insert("seq".to_owned(), json!(self.seq));
+        }
         let body = msg.to_string();
         let mut out = std::io::stdout().lock();
         let _ = write!(out, "Content-Length: {}\r\n\r\n{body}", body.len());
@@ -81,9 +94,9 @@ impl Client {
     fn respond(&mut self, req: &Json, body: Json) {
         self.send(json!({
             "type": "response",
-            "request_seq": req["seq"],
+            "request_seq": field(req, &["seq"]),
             "success": true,
-            "command": req["command"],
+            "command": field(req, &["command"]),
             "body": body,
         }));
     }
@@ -91,9 +104,9 @@ impl Client {
     fn fail(&mut self, req: &Json, message: &str) {
         self.send(json!({
             "type": "response",
-            "request_seq": req["seq"],
+            "request_seq": field(req, &["seq"]),
             "success": false,
-            "command": req["command"],
+            "command": field(req, &["command"]),
             "message": message,
         }));
     }
@@ -118,13 +131,14 @@ struct Sources {
 impl Sources {
     /// Handles `setBreakpoints`.
     fn set_breakpoints(&mut self, client: &mut Client, req: &Json) {
-        let args = &req["arguments"];
-        let path = PathBuf::from(args["source"]["path"].as_str().unwrap_or_default());
-        let lines: Vec<u32> = args["breakpoints"]
+        let args = field(req, &["arguments"]);
+        let path = field(args, &["source", "path"]).as_str().unwrap_or_default();
+        let path = PathBuf::from(path);
+        let lines: Vec<u32> = field(args, &["breakpoints"])
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|b| b["line"].as_u64().map(|l| l as u32))
+            .filter_map(|b| field(b, &["line"]).as_u64().map(to_u32))
             .collect();
         let script = papyrus_ide::read_file(&path)
             .and_then(|text| papyrus_ide::index_text(&text).name)
@@ -187,7 +201,7 @@ struct Session {
 
 impl Session {
     fn flush_output(&mut self, vm: &Vm) {
-        for line in &vm.output[self.printed.min(vm.output.len())..] {
+        for line in vm.output.iter().skip(self.printed) {
             self.client.output("stdout", line);
         }
         self.printed = vm.output.len();
@@ -216,7 +230,7 @@ impl Session {
     /// Answers a request while paused; returns `false` when the run goes on.
     fn paused_request(&mut self, vm: &Vm, req: &Json) -> bool {
         let depth = vm.stack().len();
-        let mode = match req["command"].as_str().unwrap_or_default() {
+        let mode = match command(req) {
             "continue" => Some(Mode::Run),
             "next" => Some(Mode::StepOver(depth)),
             "stepIn" => Some(Mode::StepIn),
@@ -229,12 +243,12 @@ impl Session {
             self.client.respond(req, json!({ "allThreadsContinued": true }));
             return false;
         }
-        match req["command"].as_str().unwrap_or_default() {
+        match command(req) {
             "stackTrace" => {
                 let frames: Vec<Json> = (vm.stack().iter().enumerate().rev())
                     .map(|(i, f)| {
                         json!({
-                            "id": i + 1,
+                            "id": i.saturating_add(1),
                             "name": format!("{}.{}", f.script, f.function),
                             "source": self.sources.source(&f.script),
                             "line": f.line.unwrap_or(0),
@@ -247,19 +261,19 @@ impl Session {
             }
             // Watch, hover and the debug console: an expression in a frame.
             "evaluate" => {
-                let args = &req["arguments"];
-                let frame = (args["frameId"].as_u64())
-                    .and_then(|id| vm.stack().get((id as usize).wrapping_sub(1)))
+                let args = field(req, &["arguments"]);
+                let frame = (field(args, &["frameId"]).as_u64())
+                    .and_then(|id| vm.stack().get(to_usize(id).wrapping_sub(1)))
                     .or_else(|| vm.stack().last());
-                let text = args["expression"].as_str().unwrap_or_default();
+                let text = field(args, &["expression"]).as_str().unwrap_or_default();
                 match eval::evaluate(vm, frame, text) {
                     Ok(value) => {
                         let v = self.variable(vm, text, &value);
                         self.client.respond(
                             req,
                             json!({
-                                "result": v["value"],
-                                "variablesReference": v["variablesReference"],
+                                "result": field(&v, &["value"]),
+                                "variablesReference": field(&v, &["variablesReference"]),
                             }),
                         );
                     }
@@ -267,9 +281,10 @@ impl Session {
                 }
             }
             "scopes" => {
-                let index = req["arguments"]["frameId"].as_u64().unwrap_or(1) as usize - 1;
+                let id = field(req, &["arguments", "frameId"]).as_u64().unwrap_or(1);
+                let index = to_usize(id).saturating_sub(1);
                 let mut scopes = Vec::new();
-                if index < vm.stack().len() {
+                if let Some(frame) = vm.stack().get(index) {
                     self.references.push(Reference::Locals(index));
                     scopes.push(json!({
                         "name": "Locals",
@@ -277,7 +292,7 @@ impl Session {
                         "variablesReference": self.references.len(),
                         "expensive": false,
                     }));
-                    if let Some(this) = vm.stack()[index].this {
+                    if let Some(this) = frame.this {
                         self.references.push(Reference::Object(this));
                         scopes.push(json!({
                             "name": "Self",
@@ -289,10 +304,11 @@ impl Session {
                 self.client.respond(req, json!({ "scopes": scopes }));
             }
             "variables" => {
-                let reference = req["arguments"]["variablesReference"].as_u64().unwrap_or(0);
+                let reference =
+                    field(req, &["arguments", "variablesReference"]).as_u64().unwrap_or(0);
                 let values: Vec<(String, Value)> = match self
                     .references
-                    .get((reference as usize).wrapping_sub(1))
+                    .get(to_usize(reference).wrapping_sub(1))
                 {
                     Some(Reference::Locals(i)) => {
                         vm.stack().get(*i).map(|f| f.locals.clone()).unwrap_or_default()
@@ -319,7 +335,7 @@ impl Session {
 
     /// Answers a request that does not need a paused machine.
     fn request(&mut self, req: &Json) {
-        match req["command"].as_str().unwrap_or_default() {
+        match command(req) {
             "setBreakpoints" => self.sources.set_breakpoints(&mut self.client, req),
             "threads" => self
                 .client
@@ -398,7 +414,7 @@ pub(crate) fn run(_args: &[String]) -> i32 {
     let mut configured = false;
     while launch.is_none() || !configured {
         let Ok(req) = requests.recv() else { return 0 };
-        match req["command"].as_str().unwrap_or_default() {
+        match command(&req) {
             "initialize" => {
                 client.respond(
                     &req,
@@ -412,7 +428,7 @@ pub(crate) fn run(_args: &[String]) -> i32 {
             }
             "launch" => {
                 client.respond(&req, json!({}));
-                launch = Some(req["arguments"].clone());
+                launch = Some(field(&req, &["arguments"]).clone());
             }
             "configurationDone" => {
                 client.respond(&req, json!({}));
@@ -430,17 +446,18 @@ pub(crate) fn run(_args: &[String]) -> i32 {
         }
     }
     let launch = launch.unwrap_or_default();
-    if let Some(cwd) = launch["cwd"].as_str().filter(|c| !c.is_empty()) {
+    if let Some(cwd) = field(&launch, &["cwd"]).as_str().filter(|c| !c.is_empty()) {
         let _ = std::env::set_current_dir(cwd);
     }
-    let (target, args) = match (launch["test"].as_str(), launch["run"].as_str()) {
-        (Some(test), _) => (test.to_owned(), Vec::new()),
-        (None, Some(run)) => {
-            let args = launch["args"].as_array().into_iter().flatten();
-            (run.to_owned(), args.map(|a| run::parse_arg(&json_text(a))).collect())
-        }
-        _ => (String::new(), Vec::new()),
-    };
+    let (target, args) =
+        match (field(&launch, &["test"]).as_str(), field(&launch, &["run"]).as_str()) {
+            (Some(test), _) => (test.to_owned(), Vec::new()),
+            (None, Some(run)) => {
+                let args = field(&launch, &["args"]).as_array().into_iter().flatten();
+                (run.to_owned(), args.map(|a| run::parse_arg(&json_text(a))).collect())
+            }
+            _ => (String::new(), Vec::new()),
+        };
 
     let mut scripts: Vec<PathBuf> = Vec::new();
     run::collect(&std::env::current_dir().unwrap_or_default(), &mut scripts);
@@ -456,7 +473,7 @@ pub(crate) fn run(_args: &[String]) -> i32 {
         requests: requests.clone(),
         mode: Mode::Run,
         pause: false,
-        entry: launch["stopOnEntry"].as_bool() == Some(true),
+        entry: field(&launch, &["stopOnEntry"]).as_bool() == Some(true),
         stopped: false,
         references: Vec::new(),
         printed: 0,
@@ -508,7 +525,7 @@ pub(crate) fn run(_args: &[String]) -> i32 {
     session.client.event("terminated", json!({}));
     // Until the client disconnects.
     while let Ok(req) = requests.recv() {
-        let command = req["command"].as_str().unwrap_or_default().to_owned();
+        let command = command(&req).to_owned();
         session.request(&req);
         if matches!(command.as_str(), "disconnect" | "terminate") {
             break;

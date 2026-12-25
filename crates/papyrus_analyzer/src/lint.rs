@@ -191,7 +191,8 @@ pub(crate) fn run(args: &[String]) -> i32 {
     use rayon::prelude::*;
     let reports: Vec<FileReport> =
         scripts.par_iter().map(|p| lint_file(p, &config_of(p), fix, manual_fixes, &base)).collect();
-    let (mut warnings, mut errors, mut fixed, mut fixed_files) = (0, 0, 0, 0);
+    let (mut warnings, mut errors, mut fixed, mut fixed_files) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
     for report in reports {
         for line in &report.notes {
             eprintln!("{line}");
@@ -199,13 +200,13 @@ pub(crate) fn run(args: &[String]) -> i32 {
         for (severity, line) in &report.problems {
             println!("{line}");
             match severity {
-                Severity::Error => errors += 1,
-                Severity::Warning => warnings += 1,
+                Severity::Error => errors = errors.saturating_add(1),
+                Severity::Warning => warnings = warnings.saturating_add(1),
             }
         }
         if report.fixed > 0 {
-            fixed += report.fixed;
-            fixed_files += 1;
+            fixed = fixed.saturating_add(report.fixed);
+            fixed_files = fixed_files.saturating_add(1);
         }
     }
     if fix {
@@ -254,8 +255,7 @@ fn check_vcs(paths: &[PathBuf], options: VcsOptions) -> Result<(), String> {
         if !path.to_ascii_lowercase().ends_with(".psc") {
             continue;
         }
-        let in_tree = status.as_bytes()[1];
-        if in_tree != b' ' {
+        if !status.ends_with(' ') {
             dirty.push(path);
         } else {
             staged.push(path);
@@ -324,7 +324,7 @@ fn lint_file(
     if fix && utf8 {
         let (new, applied) = papyrus_lint::fix_all(&mut ws, file, config, manual_fixes);
         if applied > 0 {
-            let mut out = Vec::with_capacity(new.len() + 3);
+            let mut out = Vec::with_capacity(new.len().saturating_add(3));
             if bom {
                 out.extend_from_slice(b"\xEF\xBB\xBF");
             }
@@ -339,8 +339,8 @@ fn lint_file(
     let text = ws.text(file).unwrap_or_default();
     for d in papyrus_lint::lint(&ws, file, config) {
         let before = &text[..usize::from(d.range.start()).min(text.len())];
-        let line = before.matches('\n').count() + 1;
-        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        let line = before.matches('\n').count().saturating_add(1);
+        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()).saturating_add(1);
         let kind = match d.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",

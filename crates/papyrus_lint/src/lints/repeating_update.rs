@@ -37,6 +37,7 @@ use papyrus_parser::{
     SyntaxKind, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use crate::{Group, Lint, bodies};
 
@@ -104,10 +105,7 @@ fn register_again(
         return Some(None);
     }
     let end = event.syntax().child_token(SyntaxKind::ENDEVENT_KW)?.text_range().start();
-    let line_start = |at: TextSize| {
-        let at = usize::from(at);
-        text[..at].rfind('\n').map_or(0, |i| i + 1)
-    };
+    let line_start = |at: TextSize| stdx::text::line_start(text, usize::from(at));
     let indent_of = |start: usize| -> String {
         text[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
     };
@@ -117,7 +115,7 @@ fn register_again(
         None => format!("{}    ", indent_of(start)),
     };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let at = TextSize::new(start as u32);
+    let at = TextSize::new(to_u32(start));
     Some(Some(TextEdit {
         range: TextRange::empty(at),
         new_text: format!("{indent}RegisterForSingleUpdate({interval}){newline}"),

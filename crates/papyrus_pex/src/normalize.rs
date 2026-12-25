@@ -164,9 +164,11 @@ impl<'p> Normalizer<'p, '_> {
             }
             let _ = write!(out, "\n        {}", inst.opcode.mnemonic());
             let jump = matches!(inst.opcode, OpCode::Jmp | OpCode::JmpT | OpCode::JmpF);
-            for (k, arg) in inst.args.iter().enumerate() {
+            let mut args = inst.args.iter();
+            while let Some(arg) = args.next() {
                 out.push(' ');
-                if jump && k + 1 == inst.args.len() {
+                // The offset of a jump is its last argument.
+                if jump && args.len() == 0 {
                     let _ = write!(out, "@{}", jump_target(i, inst).unwrap_or(usize::MAX));
                 } else {
                     self.value(out, arg, &mut temps);
@@ -190,8 +192,9 @@ impl<'p> Normalizer<'p, '_> {
                     let k = match temps.iter().position(|t| t.eq_ignore_ascii_case(&name)) {
                         Some(k) => k,
                         None => {
+                            let k = temps.len();
                             temps.push(name);
-                            temps.len() - 1
+                            k
                         }
                     };
                     write!(out, "::t{k}")

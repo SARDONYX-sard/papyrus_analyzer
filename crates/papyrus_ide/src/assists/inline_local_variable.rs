@@ -17,6 +17,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxNode, TextRange,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use super::{Assist, AssistCtx, AssistKind, TextEdit, line_range};
 use crate::{
@@ -30,7 +31,7 @@ pub(crate) fn inline_local_variable(ctx: &AssistCtx<'_>, acc: &mut Vec<Assist>) 
     let Some(func) = enclosing_body(ctx, decl_range) else { return };
     let Some(body) = Body::lower(ctx.sema, func) else { return };
     let Some(local) =
-        body.locals.iter().position(|l| l.range == decl_range).map(|i| LocalId(i as u32))
+        body.locals.iter().position(|l| l.range == decl_range).map(|i| LocalId(to_u32(i)))
     else {
         return;
     };
@@ -57,7 +58,8 @@ pub(crate) fn inline_local_variable(ctx: &AssistCtx<'_>, acc: &mut Vec<Assist>) 
     else {
         return;
     };
-    let init_text = ctx.text(var.initializer().expect("has an initializer").syntax());
+    let Some(initializer) = var.initializer() else { return };
+    let init_text = ctx.text(initializer.syntax());
     let compound = !matches!(body.expr(init), Expr::Literal(_) | Expr::Local(_));
     let mut edits: Vec<TextEdit> = uses
         .iter()

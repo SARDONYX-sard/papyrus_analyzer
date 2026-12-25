@@ -23,6 +23,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxToken, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use crate::{
     FileId, Workspace,
@@ -122,7 +123,7 @@ pub fn mod_event_ref<'a>(sema: &Sema<'a>, token: SyntaxToken<'a>) -> Option<ModE
     if name.contains('\\') {
         return None;
     }
-    let start = token.text_range().start() + TextSize::new(1);
+    let start = token.text_range().start().checked_add(TextSize::new(1))?;
     let name_range = TextRange::at(start, TextSize::of(name));
     Some(ModEventRef { token, name, name_range, usage, script, on_self })
 }
@@ -155,7 +156,7 @@ pub fn callables(sema: &Sema<'_>, callback: &ModEventRef<'_>) -> Vec<CallbackDec
         let members = sema.ws.file(file).index.members.iter().enumerate();
         members
             .filter(|(_, m)| m.is_callable() && m.property.is_none())
-            .map(move |(i, m)| CallbackDecl { name: m.name, file, index: i as u32, distance })
+            .map(move |(i, m)| CallbackDecl { name: m.name, file, index: to_u32(i), distance })
     };
     let mut out: Vec<CallbackDecl> = sema
         .chain(script)
@@ -178,7 +179,7 @@ fn callback_decl(sema: &Sema<'_>, callback: &ModEventRef<'_>) -> Option<Callback
     let script = callback.script?;
     let own = sema.chain(script).enumerate().find_map(|(distance, (file, index))| {
         let i = index.find(name, |m| m.is_callable())?;
-        Some(CallbackDecl { name, file, index: i as u32, distance: u8::from(distance > 0) })
+        Some(CallbackDecl { name, file, index: to_u32(i), distance: u8::from(distance > 0) })
     });
     if own.is_some() || !callback.on_self {
         return own;
@@ -195,7 +196,7 @@ fn callback_decl(sema: &Sema<'_>, callback: &ModEventRef<'_>) -> Option<Callback
         })
         .find_map(|(file, data)| {
             let i = data.index.find(name, |m| m.is_callable())?;
-            Some(CallbackDecl { name, file, index: i as u32, distance: 2 })
+            Some(CallbackDecl { name, file, index: to_u32(i), distance: 2 })
         })
 }
 

@@ -70,21 +70,25 @@ pub(crate) fn fold_constant_casts(ir: &mut FunctionIr) {
     let types: FxHashMap<Name, Option<TypeRef>> =
         ir.locals.iter().map(|s| (s.name, s.ty)).collect();
     let mut i = 0;
-    while i < ir.code.len() {
-        if let Some((temp, folded)) = constant_cast(&ir.code[i].0, &types)
+    while let Some((inst, _)) = ir.code.get(i) {
+        if let Some((temp, folded)) = constant_cast(inst, &types)
             && let Some(uses) = uses_in_block(ir, i, temp)
         {
             for (at, pos) in uses {
-                match &mut ir.code[at].0 {
-                    Inst::Op { args, .. } => args[pos] = folded.clone(),
-                    Inst::Jump { cond, .. } => *cond = Some(folded.clone()),
-                    Inst::Label(_) => {}
+                match ir.code.get_mut(at) {
+                    Some((Inst::Op { args, .. }, _)) => {
+                        if let Some(arg) = args.get_mut(pos) {
+                            *arg = folded.clone();
+                        }
+                    }
+                    Some((Inst::Jump { cond, .. }, _)) => *cond = Some(folded.clone()),
+                    Some((Inst::Label(_), _)) | None => {}
                 }
             }
             ir.code.remove(i);
             continue;
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 }
 
@@ -115,7 +119,7 @@ fn uses_in_block(ir: &FunctionIr, def: usize, temp: Name) -> Option<Vec<(usize, 
     let mut uses = Vec::new();
     let mut end = ir.code.len();
     let mut redefined = false;
-    for (j, (inst, _)) in ir.code.iter().enumerate().skip(def + 1) {
+    for (j, (inst, _)) in ir.code.iter().enumerate().skip(def.saturating_add(1)) {
         match inst {
             Inst::Label(_) => {
                 end = j;
@@ -125,7 +129,7 @@ fn uses_in_block(ir: &FunctionIr, def: usize, temp: Name) -> Option<Vec<(usize, 
                 if cond.as_ref().is_some_and(is) {
                     uses.push((j, 0));
                 }
-                end = j + 1;
+                end = j.saturating_add(1);
                 break;
             }
             Inst::Op { opcode, args } => {
@@ -142,7 +146,7 @@ fn uses_in_block(ir: &FunctionIr, def: usize, temp: Name) -> Option<Vec<(usize, 
                     .any(|(pos, a)| use_at(*opcode, pos) == Use::Dest && is(a))
                 {
                     redefined = true;
-                    end = j + 1;
+                    end = j.saturating_add(1);
                     break;
                 }
             }
@@ -218,11 +222,12 @@ pub(crate) fn remove_dead_jumps(ir: &mut FunctionIr) {
     }
     // A jump followed only by labels, one of which is its target.
     let mut i = 0;
-    while i < out.len() {
-        if let Inst::Jump { target, .. } = &out[i].0 {
+    while let Some((inst, _)) = out.get(i) {
+        if let Inst::Jump { target, .. } = inst {
             let target = *target;
-            let falls_through = out[i + 1..]
+            let falls_through = out
                 .iter()
+                .skip(i.saturating_add(1))
                 .map_while(|(inst, _)| match inst {
                     Inst::Label(l) => Some(*l),
                     _ => None,
@@ -233,7 +238,7 @@ pub(crate) fn remove_dead_jumps(ir: &mut FunctionIr) {
                 continue;
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     ir.code = out;
 }

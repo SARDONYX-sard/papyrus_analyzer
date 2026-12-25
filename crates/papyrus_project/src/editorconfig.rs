@@ -142,48 +142,50 @@ fn section_matches(glob: &str, relative: &str) -> bool {
 
 /// Matches an EditorConfig glob, ignoring ASCII case like Windows paths.
 fn glob_match(glob: &[u8], text: &[u8]) -> bool {
-    match glob.first() {
-        None => text.is_empty(),
-        Some(b'*') if glob.get(1) == Some(&b'*') => {
-            let rest = &glob[2..];
-            (0..=text.len()).any(|i| glob_match(rest, &text[i..]))
+    // Whether `rest` matches after skipping up to `max` bytes of the text.
+    let after_any = |rest: &[u8], max: usize| {
+        (0..=max).any(|i| text.get(i..).is_some_and(|text| glob_match(rest, text)))
+    };
+    match glob {
+        [] => text.is_empty(),
+        [b'*', b'*', rest @ ..] => after_any(rest, text.len()),
+        [b'*', rest @ ..] => {
+            after_any(rest, text.iter().position(|&b| b == b'/').unwrap_or(text.len()))
         }
-        Some(b'*') => {
-            let rest = &glob[1..];
-            (0..=text.len())
-                .take_while(|&i| i == 0 || text[i - 1] != b'/')
-                .any(|i| glob_match(rest, &text[i..]))
+        [b'?', rest @ ..] => {
+            text.split_first().is_some_and(|(&c, text)| c != b'/' && glob_match(rest, text))
         }
-        Some(b'?') => !text.is_empty() && text[0] != b'/' && glob_match(&glob[1..], &text[1..]),
-        Some(b'[') => {
-            let Some(end) = glob.iter().position(|&b| b == b']') else {
+        [b'[', rest @ ..] => {
+            let Some((set, rest)) = split_once(rest, b']') else {
                 return literal(glob, text);
             };
-            let (set, negate) = match glob.get(1) {
-                Some(b'!') => (&glob[2..end], true),
-                _ => (&glob[1..end], false),
+            let (mut set, negate) = match set {
+                [b'!', set @ ..] => (set, true),
+                _ => (set, false),
             };
-            let Some(&c) = text.first() else { return false };
+            let Some((c, text)) = text.split_first() else { return false };
             let mut hit = false;
-            let mut i = 0;
-            while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == b'-' {
-                    hit |= (set[i]..=set[i + 2]).contains(&c.to_ascii_lowercase())
-                        || (set[i]..=set[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    hit |= set[i].eq_ignore_ascii_case(&c);
-                    i += 1;
-                }
+            loop {
+                set = match set {
+                    [] => break,
+                    [lo, b'-', hi, set @ ..] => {
+                        hit |=
+                            (lo..=hi).contains(&&c.to_ascii_lowercase()) || (lo..=hi).contains(&c);
+                        set
+                    }
+                    [b, set @ ..] => {
+                        hit |= b.eq_ignore_ascii_case(c);
+                        set
+                    }
+                };
             }
-            hit != negate && glob_match(&glob[end + 1..], &text[1..])
+            hit != negate && glob_match(rest, text)
         }
-        Some(b'{') => {
-            let Some(end) = glob.iter().position(|&b| b == b'}') else {
+        [b'{', rest @ ..] => {
+            let Some((inner, rest)) = split_once(rest, b'}') else {
                 return literal(glob, text);
             };
-            let inner = std::str::from_utf8(&glob[1..end]).unwrap_or("");
-            let rest = &glob[end + 1..];
+            let inner = std::str::from_utf8(inner).unwrap_or("");
             if let Some((lo, hi)) = inner.split_once("..")
                 && let (Ok(lo), Ok(hi)) = (lo.parse::<i64>(), hi.parse::<i64>())
             {
@@ -199,12 +201,21 @@ fn glob_match(glob: &[u8], text: &[u8]) -> bool {
                 glob_match(&alt, text)
             })
         }
-        Some(_) => literal(glob, text),
+        _ => literal(glob, text),
     }
 }
 
+/// What is before and after the first `separator`.
+fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
+    let (before, rest) = bytes.split_at_checked(bytes.iter().position(|&b| b == separator)?)?;
+    Some((before, rest.split_first()?.1))
+}
+
 fn literal(glob: &[u8], text: &[u8]) -> bool {
-    !text.is_empty() && glob[0].eq_ignore_ascii_case(&text[0]) && glob_match(&glob[1..], &text[1..])
+    match (glob, text) {
+        ([g, glob @ ..], [t, text @ ..]) => g.eq_ignore_ascii_case(t) && glob_match(glob, text),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

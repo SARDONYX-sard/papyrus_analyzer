@@ -15,6 +15,7 @@ use lsp_types::{
 };
 use papyrus_ide::{FileId, FoldKind, NavFile, TextRange, TextSize};
 use rustc_hash::FxHashMap;
+use stdx::num::{to_u8, to_u32, to_usize};
 
 use crate::{conv::Lines, ext, server::Server};
 
@@ -315,8 +316,8 @@ impl Server {
 
     pub(crate) fn resolve_completion(&mut self, mut item: CompletionItem) -> CompletionItem {
         let target = item.data.as_ref().and_then(|d| {
-            let file = d.get("file")?.as_u64()? as u32;
-            let member = d.get("member")?.as_u64()? as u32;
+            let file = u32::try_from(d.get("file")?.as_u64()?).ok()?;
+            let member = u32::try_from(d.get("member")?.as_u64()?).ok()?;
             Some((FileId(file), member))
         });
         if let Some((file, member)) = target {
@@ -331,7 +332,10 @@ impl Server {
     pub(crate) fn signature_help(&mut self, params: SignatureHelpParams) -> Option<SignatureHelp> {
         let (file, _, offset) = self.position(&params.text_document_position_params)?;
         let help = papyrus_ide::signature_help(&self.ws, file, offset)?;
-        let label_utf16 = |byte: u32| help.label[..byte as usize].encode_utf16().count() as u32;
+        let label_utf16 = |byte: u32| {
+            let before = help.label.get(..to_usize(byte)).unwrap_or_default();
+            to_u32(before.encode_utf16().count())
+        };
         let parameters = help
             .params
             .iter()
@@ -498,7 +502,7 @@ impl Server {
             // rust-analyzer: `papyrus_analyzer test --doc` on that one.
             let path = &self.ws.file(file).path;
             for doc in crate::doctest::find_in(path, &text) {
-                let line = (doc.line - 1) as u32;
+                let line = to_u32(doc.line.saturating_sub(1));
                 lenses.push(CodeLens {
                     range: lsp_types::Range::new(Position::new(line, 0), Position::new(line, 0)),
                     command: Some(Command {
@@ -577,23 +581,23 @@ impl Server {
             let mut offset = tok.range.start();
             for part in text.split_inclusive('\n') {
                 let content = part.trim_end_matches(['\n', '\r']);
-                let len = content.encode_utf16().count() as u32;
+                let len = to_u32(content.encode_utf16().count());
                 if len > 0 {
                     let pos = lines.position(offset);
-                    let delta_line = pos.line - prev_line;
-                    let delta_start =
-                        if delta_line == 0 { pos.character - prev_col } else { pos.character };
+                    let delta_line = pos.line.saturating_sub(prev_line);
+                    let from_col = if delta_line == 0 { prev_col } else { 0 };
+                    let delta_start = pos.character.saturating_sub(from_col);
                     data.push(SemanticToken {
                         delta_line,
                         delta_start,
                         length: len,
-                        token_type: tok.ty as u32,
+                        token_type: tok.ty.to_u32(),
                         token_modifiers_bitset: tok.modifiers,
                     });
                     prev_line = pos.line;
                     prev_col = pos.character;
                 }
-                offset += TextSize::of(part);
+                offset = offset.checked_add(TextSize::of(part)).unwrap_or(offset);
             }
         }
         Some(data)
@@ -616,7 +620,7 @@ impl Server {
         let editor = &params.options;
         let options = papyrus_project::format_options_for(&data.path, |o| {
             o.indent = if editor.insert_spaces {
-                papyrus_fmt::Indent::Spaces(editor.tab_size.clamp(1, 16) as u8)
+                papyrus_fmt::Indent::Spaces(to_u8(editor.tab_size.clamp(1, 16)))
             } else {
                 papyrus_fmt::Indent::Tabs
             };

@@ -91,7 +91,7 @@ impl Script {
         // Line numbers by lowercase state, function (or property) and kind.
         let mut lines: FxHashMap<(String, String, u8), Vec<u32>> = FxHashMap::default();
         for f in pex.debug_info.iter().flat_map(|d| &d.functions) {
-            let at = (key(&s(f.state_name)), key(&s(f.function_name)), f.function_type as u8);
+            let at = (key(&s(f.state_name)), key(&s(f.function_name)), f.function_type.to_u8());
             lines.insert(at, f.instruction_line_numbers.iter().map(|&l| u32::from(l)).collect());
         }
         let func = |name: String, info: &FunctionInfo, at: (&str, DebugFunctionType)| {
@@ -112,7 +112,10 @@ impl Script {
                     .iter()
                     .map(|i| Inst { op: i.opcode, args: i.args.iter().map(operand).collect() })
                     .collect(),
-                lines: lines.get(&(key(at.0), key(&name), at.1 as u8)).cloned().unwrap_or_default(),
+                lines: lines
+                    .get(&(key(at.0), key(&name), at.1.to_u8()))
+                    .cloned()
+                    .unwrap_or_default(),
                 name,
             })
         };

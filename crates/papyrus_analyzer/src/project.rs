@@ -26,6 +26,7 @@ use std::{
 use lsp_types::{NumberOrString, PublishDiagnosticsParams, notification};
 use papyrus_ide::{LineIndex, TextRange, TextSize};
 use papyrus_project::{ManifestError, Project, Variables};
+use stdx::num::to_u32;
 
 use crate::{
     conv::{self, Lines},
@@ -236,7 +237,7 @@ impl Server {
             },
         };
         let range =
-            TextRange::new(TextSize::new(range.start as u32), TextSize::new(range.end as u32));
+            TextRange::new(TextSize::new(to_u32(range.start)), TextSize::new(to_u32(range.end)));
         Some((range, markdown))
     }
 
@@ -297,7 +298,7 @@ impl Server {
                     members.extend(ws.members);
                 }
                 Err(errors) => {
-                    let first = &errors[0];
+                    let Some(first) = errors.first() else { continue };
                     log::warn!("invalid {}: {first}", path.display());
                     if self.manifest_error.is_none() {
                         self.manifest_error = Some(match &first.file {
@@ -418,7 +419,7 @@ impl Server {
             .iter()
             .map(|p| {
                 let range = p.span.clone().map_or(TextRange::empty(TextSize::new(0)), |r| {
-                    TextRange::new(TextSize::new(r.start as u32), TextSize::new(r.end as u32))
+                    TextRange::new(TextSize::new(to_u32(r.start)), TextSize::new(to_u32(r.end)))
                 });
                 lsp_types::Diagnostic {
                     range: lines.range(range),
@@ -555,6 +556,7 @@ impl Server {
         }
         let mut docs = params.files;
         docs.extend(params.text_document);
+        let first = projects.first().ok_or("no project")?;
         let commands = if params.all || docs.is_empty() {
             let mut commands = Vec::new();
             for project in &projects {
@@ -566,11 +568,10 @@ impl Server {
                 .map(|doc| {
                     let path = conv::uri_to_path(&doc.uri).ok_or("not a file")?;
                     // A script of a member compiles with the settings of the member.
-                    innermost(&projects, &path).unwrap_or(&projects[0]).compile_file(&path)
+                    innermost(&projects, &path).unwrap_or(first).compile_file(&path)
                 })
                 .collect::<Result<Vec<_>, String>>()?
         };
-        let first = &projects[0];
         Ok(CompileCommandsResult {
             manifest: self.manifest.as_ref().unwrap_or(&first.manifest_path).display().to_string(),
             output: first.output.display().to_string(),
@@ -608,7 +609,7 @@ impl Server {
             Err(papyrus_compiler::CompileError::Diagnostics(errors)) => Err(format!(
                 "the script has {} errors, the first: {}",
                 errors.len(),
-                errors[0].message
+                errors.first().map_or("", |e| e.message.as_str())
             )),
         }
     }
@@ -824,7 +825,11 @@ fn batch_builtin(
         let script = command.args.remove(SCRIPT);
         let key = (command.cwd.clone(), command.output.clone(), command.args.clone());
         match by_key.get(&key) {
-            Some(&i) => groups[i].1.push(script),
+            Some(&i) => {
+                if let Some((_, scripts, _)) = groups.get_mut(i) {
+                    scripts.push(script);
+                }
+            }
             None => {
                 by_key.insert(key, groups.len());
                 groups.push((command, vec![script], true));
@@ -848,11 +853,11 @@ fn batch_builtin(
         let mut chunk: Vec<String> = Vec::new();
         let mut len = base;
         for script in scripts {
-            if !chunk.is_empty() && len + script.len() + 3 > MAX_LINE {
+            if !chunk.is_empty() && len.saturating_add(script.len()).saturating_add(3) > MAX_LINE {
                 out.push(with_scripts(&command, std::mem::take(&mut chunk)));
                 len = base;
             }
-            len += script.len() + 3;
+            len = len.saturating_add(script.len()).saturating_add(3);
             chunk.push(script);
         }
         out.push(with_scripts(&command, chunk));
@@ -876,7 +881,7 @@ fn whole_directory(scripts: &[String]) -> Option<PathBuf> {
     if scripts.len() < 2 {
         return None;
     }
-    let dir = Path::new(&scripts[0]).parent()?;
+    let dir = Path::new(scripts.first()?).parent()?;
     if scripts.iter().any(|s| Path::new(s).parent() != Some(dir)) {
         return None;
     }

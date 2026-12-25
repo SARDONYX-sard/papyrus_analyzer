@@ -28,6 +28,7 @@ use papyrus_pex::{
         property_auto_var_name,
     },
 };
+use stdx::num::{to_i32, to_i64, to_u8, to_u16, to_usize, wrap_i32};
 
 mod strings;
 
@@ -120,7 +121,7 @@ pub(crate) fn assemble(
     let user_flags_table = flags
         .defs
         .iter()
-        .map(|d| UserFlag { name: a.strings.name(d.name), flag_index: d.index as u8 })
+        .map(|d| UserFlag { name: a.strings.name(d.name), flag_index: to_u8(d.index) })
         .collect();
     let debug_info = options.debug_info.then(|| DebugInfo {
         modification_time: source.modified,
@@ -135,7 +136,7 @@ pub(crate) fn assemble(
     let now = header.time.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64)
+            .map_or(0, |d| to_i64(d.as_secs()))
     });
     PexFile {
         magic_number: LE_MAGIC_NUMBER,
@@ -217,14 +218,11 @@ impl<'a> Assembler<'_, 'a> {
         bits
     }
 
-    /// The index of state `name` in `states`, added when new.
-    fn state_index(&mut self, name: &'a str) -> usize {
-        match self.states.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            Some(i) => i,
-            None => {
-                self.states.push((name, Vec::new()));
-                self.states.len() - 1
-            }
+    /// Adds `functions` to the state `name` of `states`, itself added when new.
+    fn add_to_state(&mut self, name: &'a str, functions: impl IntoIterator<Item = Function>) {
+        match self.states.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some((_, state)) => state.extend(functions),
+            None => self.states.push((name, functions.into_iter().collect())),
         }
     }
 
@@ -250,7 +248,7 @@ impl<'a> Assembler<'_, 'a> {
             ast::Item::State(st) => {
                 let Some(name) = st.name() else { return };
                 let name = name.text();
-                self.state_index(name);
+                self.add_to_state(name, None);
                 if st.is_auto() && self.auto_state.is_empty() {
                     self.auto_state = name;
                 }
@@ -278,9 +276,8 @@ impl<'a> Assembler<'_, 'a> {
         (info, lines): (FunctionInfo, Vec<u16>),
     ) {
         let has_code = !info.is_native();
-        let index = self.state_index(state);
         let name_id = self.strings.id(name);
-        self.states[index].1.push(Function { name: name_id, info });
+        self.add_to_state(state, Some(Function { name: name_id, info }));
         if has_code {
             self.debug_entry(state, name, DebugFunctionType::Method, lines);
         }
@@ -343,7 +340,7 @@ impl<'a> Assembler<'_, 'a> {
             };
             property.flags = PropertyFlags::READ;
             property.read_handler = Some(info);
-            self.debug_entry("", name, DebugFunctionType::Getter, vec![line as u16]);
+            self.debug_entry("", name, DebugFunctionType::Getter, vec![to_u16(line)]);
         } else if prop.is_auto() {
             let var = property_auto_var_name(name);
             // Flags only allowed on variables (`Conditional`) go to the
@@ -393,10 +390,11 @@ impl<'a> Assembler<'_, 'a> {
             let ret = f.return_type().and_then(TypeRef::from_ast);
             let user = self.user_flags(f.flags(), FlagTargets::FUNCTION);
             (ret, f.is_global(), f.is_native(), user, f.param_list())
-        } else {
-            let e = ast::Event::cast(node).expect("function or event");
+        } else if let Some(e) = ast::Event::cast(node) {
             let user = self.user_flags(e.flags(), FlagTargets::FUNCTION);
             (None, false, e.is_native(), user, e.param_list())
+        } else {
+            (None, false, false, 0, None)
         };
         let sema = self.cx.sema;
         // Lowered by the checks, unless they skipped the bodies.
@@ -465,11 +463,11 @@ impl<'a> Assembler<'_, 'a> {
                 Inst::Op { opcode, args } => (*opcode, self.arguments(*opcode, args)),
                 Inst::Jump { opcode, cond, target } => {
                     // Offsets are relative to the jump.
-                    let here = instructions.len() as i64;
-                    let to = positions[target.0 as usize] as i64;
+                    let here = to_i64(instructions.len());
+                    let to = to_i64(positions.get(to_usize(target.0)).copied().unwrap_or(0));
                     let mut args: Vec<VariableValue> =
                         cond.iter().map(|c| self.strings.value(c)).collect();
-                    args.push(VariableValue::Integer((to - here) as i32));
+                    args.push(VariableValue::Integer(wrap_i32(to.saturating_sub(here))));
                     (*opcode, args)
                 }
             };
@@ -501,21 +499,24 @@ impl<'a> Assembler<'_, 'a> {
     /// The arguments of an instruction; calls get the count of their
     /// variadic arguments after the fixed ones.
     fn arguments(&mut self, opcode: OpCode, args: &[Operand]) -> Vec<VariableValue> {
-        let fixed = opcode.argument_count().min(args.len());
-        let mut out = Vec::with_capacity(args.len() + 1);
-        out.extend(args[..fixed].iter().map(|a| self.strings.value(a)));
+        let (fixed, variadic) =
+            args.split_at_checked(opcode.argument_count()).unwrap_or((args, &[]));
+        let mut out = Vec::with_capacity(args.len().saturating_add(1));
+        out.extend(fixed.iter().map(|a| self.strings.value(a)));
         if opcode.is_variadic() {
-            out.push(VariableValue::Integer((args.len() - fixed) as i32));
+            out.push(VariableValue::Integer(to_i32(variadic.len())));
         }
-        out.extend(args[fixed..].iter().map(|a| self.strings.value(a)));
+        out.extend(variadic.iter().map(|a| self.strings.value(a)));
         out
     }
 
     /// The `GetState` and `GotoState` functions every script has, unless it
     /// defines them.
     fn state_functions(&mut self) {
-        let defined =
-            |a: &Self, name: &str| a.states[0].1.iter().any(|f| a.strings_eq(f.name, name));
+        let defined = |a: &Self, name: &str| {
+            let empty_state = a.states.iter().find(|(state, _)| state.is_empty());
+            empty_state.is_some_and(|(_, fs)| fs.iter().any(|f| a.strings_eq(f.name, name)))
+        };
         if !defined(self, "GotoState") {
             let call = |name: &str| {
                 let args =
@@ -539,7 +540,7 @@ impl<'a> Assembler<'_, 'a> {
                 FunctionFlags::empty(),
             );
             let name = self.strings.id("GotoState");
-            self.states[0].1.push(Function { name, info });
+            self.add_to_state("", Some(Function { name, info }));
         }
         if !defined(self, "GetState") {
             let ret = Inst::Op { opcode: OpCode::Ret, args: vec![Operand::var("::State")] };
@@ -552,7 +553,7 @@ impl<'a> Assembler<'_, 'a> {
                 FunctionFlags::empty(),
             );
             let name = self.strings.id("GetState");
-            self.states[0].1.push(Function { name, info });
+            self.add_to_state("", Some(Function { name, info }));
         }
     }
 

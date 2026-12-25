@@ -24,6 +24,7 @@ use papyrus_parser::{
     SyntaxKind, TextRange,
     ast::{self, AstNode},
 };
+use stdx::num::to_usize;
 
 use crate::{Group, Lint, bodies};
 
@@ -44,7 +45,7 @@ fn redundant(sema: &Sema<'_>, body: &Body) -> Vec<(TextRange, String)> {
     let mut out = Vec::new();
     for (expr, range) in &body.exprs {
         let Expr::Cast { expr: value, ty: Some(ty) } = expr else { continue };
-        if let Some(Ty::Value(actual)) = types.types.get(value.0 as usize)
+        if let Some(Ty::Value(actual)) = types.types.get(to_usize(value.0))
             && actual == ty
         {
             out.push((*range, ty.to_string()));

@@ -14,23 +14,20 @@ pub(crate) fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     let s = uri.as_str();
     let rest = s.strip_prefix("file://")?;
     // Skip the authority (usually empty).
-    let path = &rest[rest.find('/')?..];
+    let path = rest.get(rest.find('/')?..)?;
     let decoded = percent_decode(path)?;
     // `/c:/foo` on Windows.
-    let bytes = decoded.as_bytes();
-    let path = if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        decoded[1..].replace('/', "\\")
-    } else {
-        decoded
+    let path = match decoded.strip_prefix('/') {
+        Some(path) if matches!(path.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic()) => {
+            path.replace('/', "\\")
+        }
+        _ => decoded,
     };
     Some(PathBuf::from(path))
 }
 
 /// Converts an absolute path into a `file://` URI.
+#[expect(clippy::expect_used, reason = "the URI of the fallback is a constant")]
 pub(crate) fn path_to_uri(path: &Path) -> Uri {
     let s = path.to_string_lossy().replace('\\', "/");
     let mut out = String::from("file://");
@@ -40,7 +37,7 @@ pub(crate) fn path_to_uri(path: &Path) -> Uri {
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(b as char);
+                out.push(char::from(b));
             }
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -49,18 +46,17 @@ pub(crate) fn path_to_uri(path: &Path) -> Uri {
 }
 
 fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = if b == b'%' {
+            let (hex, tail) = tail.split_at_checked(2)?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            tail
         } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+            out.push(b);
+            tail
+        };
     }
     String::from_utf8(out).ok()
 }

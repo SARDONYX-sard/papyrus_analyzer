@@ -66,7 +66,7 @@ pub fn folding_ranges(ws: &Workspace, file: FileId) -> Vec<Fold> {
 
         // Comments: multi-line block comments, and runs of line comments.
         let mut run: Option<TextRange> = None;
-        let mut lines_in_run = 0;
+        let mut lines_in_run = 0_usize;
         for tok in sema.root.descendant_tokens() {
             match tok.kind() {
                 SyntaxKind::BLOCK_COMMENT | SyntaxKind::DOC_COMMENT
@@ -76,7 +76,7 @@ pub fn folding_ranges(ws: &Workspace, file: FileId) -> Vec<Fold> {
                 }
                 SyntaxKind::LINE_COMMENT => {
                     run = Some(run.map_or(tok.text_range(), |r| r.cover(tok.text_range())));
-                    lines_in_run += 1;
+                    lines_in_run = lines_in_run.saturating_add(1);
                 }
                 SyntaxKind::WHITESPACE | SyntaxKind::NEWLINE => {}
                 _ => {

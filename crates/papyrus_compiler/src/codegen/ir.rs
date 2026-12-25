@@ -14,6 +14,7 @@ use std::fmt;
 use papyrus_ide::index::TypeRef;
 use papyrus_intern::Name;
 use papyrus_pex::pex::OpCode;
+use stdx::num::to_usize;
 
 /// A value used by an instruction.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,17 +160,23 @@ impl FunctionIr {
             .code
             .iter()
             .filter_map(|(inst, _)| match inst {
-                Inst::Label(l) | Inst::Jump { target: l, .. } => Some(l.0 as usize + 1),
+                Inst::Label(l) | Inst::Jump { target: l, .. } => {
+                    Some(to_usize(l.0).saturating_add(1))
+                }
                 Inst::Op { .. } => None,
             })
             .max()
             .unwrap_or(0);
         let mut positions = vec![None; count];
-        let mut index = 0;
+        let mut index = 0_usize;
         for (inst, _) in &self.code {
             match inst {
-                Inst::Label(l) => positions[l.0 as usize] = Some(index),
-                _ => index += 1,
+                Inst::Label(l) => {
+                    if let Some(position) = positions.get_mut(to_usize(l.0)) {
+                        *position = Some(index);
+                    }
+                }
+                _ => index = index.saturating_add(1),
             }
         }
         positions.into_iter().map(|p| p.unwrap_or(index)).collect()

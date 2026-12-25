@@ -19,6 +19,7 @@ use papyrus_pex::PexFile;
 use papyrus_vm::{Script, ScriptLoader, Value, Vm};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use stdx::num::to_usize;
 
 const USAGE: &str = "\
 usage: papyrus_analyzer run Script.Function [ARG]...
@@ -115,17 +116,18 @@ type ScriptPaths = FxHashMap<String, PathBuf>;
 /// problem matchers of editors turn into diagnostics at that place. The column
 /// is the start of the line.
 fn located_errors(vm: &Vm, paths: &ScriptPaths) -> Vec<String> {
-    (0..vm.errors.len())
-        .filter_map(|i| {
+    (vm.errors.iter().enumerate())
+        .filter_map(|(i, error)| {
             let site = vm.error_site(i)?;
             let line = site.line?;
             let path = paths.get(&site.script.to_ascii_lowercase())?;
             let text = papyrus_ide::read_file(path).unwrap_or_default();
             let indent = text
                 .lines()
-                .nth(line.saturating_sub(1) as usize)
+                .nth(to_usize(line.saturating_sub(1)))
                 .map_or(0, |l| l.chars().take_while(|c| c.is_whitespace()).count());
-            Some(format!("{}({line},{}): {}", path.display(), indent + 1, vm.errors[i]))
+            let column = indent.saturating_add(1);
+            Some(format!("{}({line},{column}): {error}", path.display()))
         })
         .collect()
 }
@@ -183,7 +185,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         eprintln!("{USAGE}");
         return 2;
     };
-    let values: Vec<Value> = args[1..].iter().map(|a| parse_arg(a)).collect();
+    let values: Vec<Value> = args.iter().skip(1).map(|a| parse_arg(a)).collect();
 
     let mut scripts: Vec<PathBuf> = Vec::new();
     collect(&std::env::current_dir().unwrap_or_default(), &mut scripts);
@@ -275,7 +277,7 @@ pub(crate) fn test(args: &[String]) -> i32 {
             .clone()
             .filter(|m| selected(&format!("{}.{}", m.script, m.function), &m.path, args))
             .collect();
-        let filtered_out = all.count() - tests.len();
+        let filtered_out = all.count().saturating_sub(tests.len());
 
         // Like `cargo test`: a line per test, then the output of the failures,
         // then the summary.
@@ -342,7 +344,7 @@ pub(crate) fn test(args: &[String]) -> i32 {
         for (name, _, problem, _) in &results {
             print_verdict(name, problem.is_some());
         }
-        failed |= report(&results, all - docs.len(), started);
+        failed |= report(&results, all.saturating_sub(docs.len()), started);
     }
     i32::from(failed)
 }
@@ -389,7 +391,7 @@ fn report(results: &[TestResult], filtered_out: usize, started: std::time::Insta
     let verdict = if failed > 0 { paint(RED, "FAILED") } else { paint(GREEN, "ok") };
     println!(
         "\ntest result: {verdict}. {} passed; {failed} failed; {filtered_out} filtered out; finished in {:.2}s\n",
-        results.len() - failed,
+        results.len().saturating_sub(failed),
         started.elapsed().as_secs_f64()
     );
     failed > 0

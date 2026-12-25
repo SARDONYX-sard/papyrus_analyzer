@@ -29,6 +29,7 @@ use papyrus_parser::{
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::num::to_u16;
 
 use crate::log;
 
@@ -71,7 +72,7 @@ fn load_docs(
     // file, the first import directory winning.
     let mut files: FxHashMap<Name, (PathBuf, Origin)> = FxHashMap::default();
     for (i, dir) in imports.iter().enumerate() {
-        let origin = Origin::Import(i.min(u16::MAX as usize) as u16);
+        let origin = Origin::Import(to_u16(i));
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
         for path in scripts_of(&dir) {
             let Some(stem) = path.file_stem() else { continue };
@@ -89,7 +90,7 @@ fn load_docs(
         ws.set_disk_doc(path, doc, index, Origin::Workspace);
     }
 
-    let mut parsed = 0;
+    let mut parsed = 0_usize;
     while let Some(name) = queue.pop() {
         if !loaded.insert(name) {
             continue;
@@ -99,18 +100,18 @@ fn load_docs(
         let index = papyrus_ide::index_text(&text);
         declared_names(&index, &mut queue);
         ws.set_disk_index(path.clone(), index, *origin);
-        parsed += 1;
+        parsed = parsed.saturating_add(1);
     }
 
     // The rest by name only; not the ones a previous load parsed.
-    let mut stubs = 0;
+    let mut stubs = 0_usize;
     for (&name, (path, origin)) in &files {
         if loaded.contains(&name) || ws.file_id(path).is_some() {
             continue;
         }
         let index = ScriptIndex { name: Some(name), ..ScriptIndex::default() };
         ws.set_disk_index(path.clone(), index, *origin);
-        stubs += 1;
+        stubs = stubs.saturating_add(1);
     }
     log::info!("parsed {parsed} scripts, {stubs} by name only, in {:?}", start.elapsed());
 }

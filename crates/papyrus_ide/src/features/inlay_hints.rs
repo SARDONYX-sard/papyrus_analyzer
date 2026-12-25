@@ -110,11 +110,8 @@ fn repeats(value: ast::Expr<'_>, param: Name) -> bool {
 /// `akActor` → `Actor`: Papyrus parameters are prefixed by `a` (argument)
 /// and a type letter (`k` object, `i` int, `f` float, `b` bool, `s` string).
 fn strip_type_prefix(name: &str) -> &str {
-    let bytes = name.as_bytes();
-    if bytes.len() > 2
-        && bytes[0] == b'a'
-        && matches!(bytes[1], b'k' | b'i' | b'f' | b'b' | b's')
-        && bytes[2].is_ascii_uppercase()
+    if let [b'a', b'k' | b'i' | b'f' | b'b' | b's', letter, ..] = name.as_bytes()
+        && letter.is_ascii_uppercase()
     {
         &name[2..]
     } else {

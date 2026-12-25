@@ -27,6 +27,8 @@ use papyrus_ide::{
     index::{Flags, Member},
 };
 use papyrus_parser::attrs::{Misplacement, attributes, misplaced};
+use stdx::num::to_u32;
+use stdx::text::{indent, line_end, line_start, next_line, offset_in};
 
 /// The code of the problem of an attribute in the wrong place.
 const MISPLACED: &str = "misplaced-attribute";
@@ -129,29 +131,30 @@ fn native<'a>(ws: &'a Workspace, script: &str, function: &str) -> Option<(FileId
 /// Whether the line of `offset` has an attribute, to parse only then.
 fn on_attribute_line(text: &str, offset: TextSize) -> bool {
     let at = usize::from(offset).min(text.len());
-    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-    text[line_start..line_end].contains("#[") || text[line_start..line_end].contains("#![")
+    let line = text.get(line_start(text, at)..line_end(text, at)).unwrap_or_default();
+    line.contains("#[") || line.contains("#![")
 }
 
 /// Why the mock function `mock` cannot replace `native`.
 fn mock_mismatch(mock: &Member, native: &Member) -> Option<String> {
-    let receiver = mock.params.len() == native.params.len() + 1;
+    let receiver = mock.params.len() == native.params.len().saturating_add(1);
     if mock.params.len() != native.params.len() && !receiver {
         return Some(format!(
             "expected {} parameters (or {} with the object the native is called on first), found {}",
             native.params.len(),
-            native.params.len() + 1,
+            native.params.len().saturating_add(1),
             mock.params.len()
         ));
     }
-    if receiver && mock.params[0].ty.is_none_or(|ty| ty.object().is_none()) {
+    if let Some(first) = mock.params.first().filter(|_| receiver)
+        && first.ty.is_none_or(|ty| ty.object().is_none())
+    {
         return Some(format!(
             "the extra first parameter `{}` receives the object the native is called on: it must have an object type",
-            mock.params[0].name.as_str()
+            first.name.as_str()
         ));
     }
-    let params = mock.params[usize::from(receiver)..].iter().zip(&native.params);
+    let params = mock.params.iter().skip(usize::from(receiver)).zip(&native.params);
     for (m, n) in params {
         if m.ty != n.ty {
             let ty = |t: Option<papyrus_ide::index::TypeRef>| {
@@ -277,8 +280,7 @@ impl Ignores {
 
 /// The range of `part`, a slice of the file text `text`.
 fn range_of(text: &str, part: &str) -> TextRange {
-    let start = part.as_ptr() as usize - text.as_ptr() as usize;
-    TextRange::at(TextSize::new(start as u32), TextSize::of(part))
+    TextRange::at(TextSize::new(to_u32(offset_in(text, part))), TextSize::of(part))
 }
 
 /// Problems of the attributes: unknown attributes and lints, mocks that
@@ -369,7 +371,7 @@ pub fn attribute_hover(
         comment.text_range().contains(start)
     })?;
     let lines = |r: TextRange| {
-        let line = |o: TextSize| text[..usize::from(o)].matches('\n').count() + 1;
+        let line = |o: TextSize| text[..usize::from(o)].matches('\n').count().saturating_add(1);
         let (first, last) = (line(r.start()), line(r.end()));
         if first == last { format!("line {first}") } else { format!("lines {first}–{last}") }
     };
@@ -433,11 +435,11 @@ pub fn attribute_hover(
     } else {
         // The brackets: the whole attribute.
         let start = text[..usize::from(path_range.start())].rfind('#')?;
-        let end = text[at..].find(']').map(|i| at + i + 1)?;
+        let end = text[at..].find(']').map(|i| at.saturating_add(i).saturating_add(1))?;
         if at < start || end > usize::from(comment.text_range().end()) {
             return None;
         }
-        TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32))
+        TextRange::new(TextSize::new(to_u32(start)), TextSize::new(to_u32(end)))
     };
     let syntax = if attr.inner { "#![...]" } else { "#[...]" };
     Some((
@@ -464,7 +466,8 @@ pub fn attribute_definition(ws: &Workspace, file: FileId, offset: TextSize) -> O
         .flat_map(|a| &a.args)
         .find(|arg| range_of(text, arg).contains_inclusive(offset))?;
     let (script, function) = arg.split_once('.')?;
-    let on_script = usize::from(offset) <= usize::from(range_of(text, arg).start()) + script.len();
+    let on_script = usize::from(offset)
+        <= usize::from(range_of(text, arg).start()).saturating_add(script.len());
     let (script, function) = (script.trim(), function.trim());
     let (target, focus_range, full_range) = if on_script {
         let f = script_file(ws, script)?;
@@ -486,14 +489,12 @@ pub fn attribute_completions(
 ) -> Option<(TextRange, Vec<(String, String)>)> {
     let text = &*ws.text(file)?;
     let at = usize::from(offset).min(text.len());
-    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-    let line = &text[line_start..at];
+    let line = text.get(line_start(text, at)..at)?;
     // Attributes go alone on their line, not after code.
-    let semicolon = line.find(';')?;
-    if !line[..semicolon].trim().is_empty() {
+    let (code, comment) = line.split_once(';')?;
+    if !code.trim().is_empty() {
         return None;
     }
-    let comment = &line[semicolon + 1..];
     let body = comment.trim_start();
     let body = body.strip_prefix("#![").or_else(|| body.strip_prefix("#["))?;
     if body.contains(']') {
@@ -510,7 +511,7 @@ pub fn attribute_completions(
             Some((script, word)) => (Some(script.trim()), word),
             None => (None, arg),
         };
-        let replace = TextRange::new(TextSize::new((at - word.len()) as u32), offset);
+        let replace = TextRange::new(TextSize::new(to_u32(at.saturating_sub(word.len()))), offset);
         let items = match script {
             None => ws
                 .all_scripts()
@@ -525,14 +526,10 @@ pub fn attribute_completions(
         return Some((replace, items));
     }
     // The word being typed.
-    let word_len = body.len()
-        - body
-            .trim_end_matches(|c: char| {
-                c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':'
-            })
-            .len();
-    let replace = TextRange::new(TextSize::new((at - word_len) as u32), offset);
-    let before = &body[..body.len() - word_len];
+    let before = body
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':');
+    let word_start = at.saturating_sub(body.len().saturating_sub(before.len()));
+    let replace = TextRange::new(TextSize::new(to_u32(word_start)), offset);
     let items = if before.is_empty() {
         ATTRIBUTES.iter().map(|d| (d.path.to_owned(), d.detail.to_owned())).collect()
     } else if before.trim_start().to_ascii_lowercase().starts_with("allow(")
@@ -555,12 +552,11 @@ pub fn attribute_completions(
 /// statement, or in the whole file.
 pub(crate) fn ignore_fixes(text: &str, d: &Diagnostic) -> Vec<Assist> {
     let start = usize::from(d.range.start());
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let line = &text[line_start..];
-    let indent = &line[..line.len() - line.trim_start().len()];
+    let line_start = line_start(text, start);
+    let indent = indent(text.get(line_start..).unwrap_or_default());
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let name = d.code.replace('-', "_");
-    let at = |offset: usize| TextRange::empty(TextSize::new(offset as u32));
+    let at = |offset: usize| TextRange::empty(TextSize::new(to_u32(offset)));
     vec![
         Assist {
             id: "allow_lint",
@@ -598,21 +594,21 @@ pub(crate) fn attribute_fixes(text: &str, d: &Diagnostic) -> Option<Assist> {
     let (start, end) = (usize::from(d.range.start()), usize::from(d.range.end()));
     let comment = &text[start..end];
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_start = line_start(text, start);
     let before = &text[line_start..start];
     // After code: from the end of the code; alone: the whole line.
     let removed = if before.trim().is_empty() {
-        let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
-        TextRange::new(TextSize::new(line_start as u32), TextSize::new(line_end as u32))
+        let line_end = next_line(text, end);
+        TextRange::new(TextSize::new(to_u32(line_start)), TextSize::new(to_u32(line_end)))
     } else {
-        let code_end = line_start + before.trim_end().len();
-        TextRange::new(TextSize::new(code_end as u32), d.range.end())
+        let code_end = line_start.saturating_add(before.trim_end().len());
+        TextRange::new(TextSize::new(to_u32(code_end)), d.range.end())
     };
     let inner = comment.trim_start_matches(';').trim_start().starts_with("#![");
     let (label, at, new_text) = if inner {
         ("Move the attribute to the top of the file", 0, format!("{comment}{newline}"))
     } else {
-        let indent = &before[..before.len() - before.trim_start().len()];
+        let indent = indent(before);
         ("Move the attribute above", line_start, format!("{indent}{comment}{newline}"))
     };
     Some(Assist {
@@ -621,7 +617,7 @@ pub(crate) fn attribute_fixes(text: &str, d: &Diagnostic) -> Option<Assist> {
         kind: AssistKind::QuickFix,
         target: d.range,
         edits: vec![
-            TextEdit { range: TextRange::empty(TextSize::new(at as u32)), new_text },
+            TextEdit { range: TextRange::empty(TextSize::new(to_u32(at))), new_text },
             TextEdit { range: removed, new_text: String::new() },
         ],
         fixes: Some(MISPLACED),
@@ -631,6 +627,8 @@ pub(crate) fn attribute_fixes(text: &str, d: &Diagnostic) -> Option<Assist> {
 
 #[cfg(test)]
 mod tests {
+    use stdx::num::to_u32;
+
     use crate::test_utils::check;
 
     const BODY: &str = "Function F()\n    Int a = 1\n    ; #[allow(unused_local)]\n    Int b = 2\n    ; #[allow(suspicious)] because\n    Int c = 3\n    ; #[allow(bool-literal-comparison)]\n    Int d = 4\nEndFunction\n";
@@ -669,7 +667,7 @@ mod tests {
         let src = "ScriptName T\n; #[mock(Utility.RandomInt)]\nInt Function Roll(Int a, Int b)\nEndFunction\n";
         let (ws, file) = workspace(src);
         let goto = |needle: &str| {
-            let offset = papyrus_ide::TextSize::new((src.find(needle).unwrap() + 1) as u32);
+            let offset = papyrus_ide::TextSize::new(to_u32(src.find(needle).unwrap() + 1));
             let target = super::attribute_definition(&ws, file, offset).unwrap();
             UTILITY[target.focus_range].to_owned()
         };
@@ -711,7 +709,7 @@ mod tests {
         let src = "ScriptName T\n; #[allow(unused_local, style)] why\nFunction F()\nEndFunction\n; #[test]\nFunction G()\nEndFunction\n; #[mock(Utility.RandomInt)]\nInt Function Roll(Int a, Int b)\nEndFunction\n";
         let (ws, file) = workspace(src);
         let hover = |needle: &str| {
-            let offset = papyrus_ide::TextSize::new((src.find(needle).unwrap() + 1) as u32);
+            let offset = papyrus_ide::TextSize::new(to_u32(src.find(needle).unwrap() + 1));
             super::attribute_hover(&ws, file, offset).map(|(r, md)| (src[r].to_owned(), md))
         };
         let (word, md) = hover("test").unwrap();
@@ -802,7 +800,7 @@ mod tests {
 
         let at = |from: usize| {
             let start = src[from..].find("b == True").unwrap() + from;
-            papyrus_ide::TextRange::at((start as u32).into(), 9.into())
+            papyrus_ide::TextRange::at(to_u32(start).into(), 9.into())
         };
         let inside = at(0);
         let outside = at(fragment.len());

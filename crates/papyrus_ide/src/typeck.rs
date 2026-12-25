@@ -27,6 +27,7 @@
 
 use papyrus_intern::Name;
 use papyrus_parser::TextRange;
+use stdx::num::to_usize;
 
 use crate::{
     hir::{Arg, BinaryOp, Body, BodyKind, Expr, ExprId, Literal, Stmt, StmtId, UnaryOp},
@@ -323,11 +324,13 @@ impl Checker<'_, '_> {
     }
 
     fn expr(&mut self, id: ExprId) -> Ty {
-        if let Some(ty) = self.types[id.0 as usize] {
+        if let Some(&Some(ty)) = self.types.get(to_usize(id.0)) {
             return ty;
         }
         let ty = self.infer(id);
-        self.types[id.0 as usize] = Some(ty);
+        if let Some(known) = self.types.get_mut(to_usize(id.0)) {
+            *known = Some(ty);
+        }
         ty
     }
 
@@ -383,7 +386,7 @@ impl Checker<'_, '_> {
                 let index_ty = self.expr(index);
                 self.expect(index, index_ty, TypeRef::INT);
                 match base_ty {
-                    Ty::Value(t) if t.array => Ty::Value(t.element().expect("array")),
+                    Ty::Value(t) if t.array => t.element().map_or(Ty::Unknown, Ty::Value),
                     Ty::Unknown => Ty::Unknown,
                     other => {
                         let range = self.body.expr_range(base);
@@ -552,7 +555,7 @@ impl Checker<'_, '_> {
         arg_types: &[Ty],
     ) {
         let mut given = vec![false; params.len()];
-        let mut positional = 0;
+        let mut positional = 0_usize;
         for (arg, &ty) in args.iter().zip(arg_types) {
             let slot = match arg.name {
                 Some(n) => match params.iter().position(|p| p.0 == n) {
@@ -561,11 +564,12 @@ impl Checker<'_, '_> {
                     None => continue,
                 },
                 None => {
-                    positional += 1;
-                    positional - 1
+                    let slot = positional;
+                    positional = positional.saturating_add(1);
+                    slot
                 }
             };
-            let Some(param) = params.get(slot) else {
+            let (Some(param), Some(given)) = (params.get(slot), given.get_mut(slot)) else {
                 self.error(
                     arg.range,
                     "wrong-arg-count",
@@ -573,7 +577,7 @@ impl Checker<'_, '_> {
                 );
                 continue;
             };
-            given[slot] = true;
+            *given = true;
             if let Some(expected) = param.1 {
                 self.expect(arg.value, ty, expected);
             }
@@ -604,7 +608,7 @@ impl Checker<'_, '_> {
                 }
             }
             Def::Param { file, member, param } => {
-                Ty::of(self.sema.member(file, member).params[param as usize].ty)
+                Ty::of(self.sema.member(file, member).param(param).ty)
             }
             Def::Script { file } => {
                 self.sema.ws.file(file).index.name.map_or(Ty::Unknown, Ty::Script)
@@ -648,9 +652,9 @@ impl Checker<'_, '_> {
     /// Whether `script` is `ancestor` or extends it. `None` when the chain is
     /// not fully known.
     fn extends(&self, script: Name, ancestor: Name) -> Option<bool> {
-        let mut len = 0;
+        let mut len = 0_usize;
         for (_, index) in self.sema.chain(script) {
-            len += 1;
+            len = len.saturating_add(1);
             if index.name == Some(ancestor) {
                 return Some(true);
             }

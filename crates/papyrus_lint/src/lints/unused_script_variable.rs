@@ -44,10 +44,10 @@ fn run(sema: &Sema<'_>, out: &mut Vec<Diagnostic>) {
     for body in bodies(sema) {
         mark_reads(sema, &body, &mut read);
     }
-    for (i, member) in members.iter().enumerate() {
+    for (member, read) in members.iter().zip(read) {
         let conditional =
             member.user_flags.iter().any(|f| f.as_str().eq_ignore_ascii_case("Conditional"));
-        if member.kind == MemberKind::Variable && !read[i] && !conditional {
+        if member.kind == MemberKind::Variable && !read && !conditional {
             out.push(Diagnostic::warning(
                 member.name_range,
                 CODE,
@@ -62,10 +62,10 @@ fn mark_reads(sema: &Sema<'_>, body: &Body, read: &mut [bool]) {
     let mut targets = vec![false; body.exprs.len()];
     for (stmt, _) in &body.stmts {
         if let Stmt::Assign { op: None, target, .. } = stmt {
-            targets[target.0 as usize] = true;
+            crate::set(&mut targets, target.0);
         }
     }
-    for (i, (expr, _)) in body.exprs.iter().enumerate() {
+    for ((expr, _), is_target) in body.exprs.iter().zip(targets) {
         let def = match expr {
             Expr::Def(def) => def,
             Expr::Field { def: Some(def), .. } => def,
@@ -73,9 +73,9 @@ fn mark_reads(sema: &Sema<'_>, body: &Body, read: &mut [bool]) {
         };
         if let Def::Member { file, index } = *def
             && file == sema.file
-            && !targets[i]
+            && !is_target
         {
-            read[index as usize] = true;
+            crate::set(read, index);
         }
     }
 }

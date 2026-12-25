@@ -4,6 +4,7 @@
 //! while the syntax tree works with UTF-8 byte offsets.
 
 use papyrus_parser::{TextRange, TextSize};
+use stdx::num::{to_u32, to_usize};
 
 /// A zero-based line and UTF-16 column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,52 +32,61 @@ impl LineIndex {
         let mut non_ascii_lines = vec![false];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
-                line_starts.push(i as u32 + 1);
+                line_starts.push(to_u32(i).saturating_add(1));
                 non_ascii_lines.push(false);
-            } else if b >= 0x80 {
-                *non_ascii_lines.last_mut().unwrap() = true;
+            } else if b >= 0x80
+                && let Some(line) = non_ascii_lines.last_mut()
+            {
+                *line = true;
             }
         }
-        LineIndex { line_starts, non_ascii_lines, len: text.len() as u32 }
+        LineIndex { line_starts, non_ascii_lines, len: to_u32(text.len()) }
+    }
+
+    fn is_non_ascii(&self, line: usize) -> bool {
+        self.non_ascii_lines.get(line).copied().unwrap_or(false)
     }
 
     /// Number of lines.
     pub fn line_count(&self) -> u32 {
-        self.line_starts.len() as u32
+        to_u32(self.line_starts.len())
     }
 
     /// Converts a byte offset into a position. `text` must be the indexed text.
     pub fn line_col(&self, text: &str, offset: TextSize) -> LineCol {
         let offset = u32::from(offset).min(self.len);
-        let line = self.line_starts.partition_point(|&s| s <= offset) - 1;
-        let start = self.line_starts[line];
-        let col = if self.non_ascii_lines[line] {
-            let mut end = offset as usize;
+        let line = self.line_starts.partition_point(|&s| s <= offset).saturating_sub(1);
+        let start = self.line_starts.get(line).copied().unwrap_or(0);
+        let col = if self.is_non_ascii(line) {
+            let mut end = to_usize(offset);
             while !text.is_char_boundary(end) {
-                end -= 1;
+                end = end.saturating_sub(1);
             }
-            text[start as usize..end].encode_utf16().count() as u32
+            let before = text.get(to_usize(start)..end).unwrap_or_default();
+            to_u32(before.encode_utf16().count())
         } else {
-            offset - start
+            offset.saturating_sub(start)
         };
-        LineCol { line: line as u32, col }
+        LineCol { line: to_u32(line), col }
     }
 
     /// Converts a position into a byte offset, clamping out-of-range values.
     pub fn offset(&self, text: &str, pos: LineCol) -> TextSize {
-        let Some(&start) = self.line_starts.get(pos.line as usize) else {
+        let line = to_usize(pos.line);
+        let Some(&start) = self.line_starts.get(line) else {
             return TextSize::new(self.len);
         };
-        let end = self.line_starts.get(pos.line as usize + 1).map_or(self.len, |&next| next);
-        if !self.non_ascii_lines[pos.line as usize] {
-            return TextSize::new((start + pos.col).min(end));
+        let end = self.line_starts.get(line.saturating_add(1)).copied().unwrap_or(self.len);
+        if !self.is_non_ascii(line) {
+            return TextSize::new((start.saturating_add(pos.col)).min(end));
         }
-        let mut utf16 = 0;
-        for (i, c) in text[start as usize..end as usize].char_indices() {
+        let mut utf16 = 0_u32;
+        let line = text.get(to_usize(start)..to_usize(end)).unwrap_or_default();
+        for (i, c) in line.char_indices() {
             if utf16 >= pos.col {
-                return TextSize::new(start + i as u32);
+                return TextSize::new(start.saturating_add(to_u32(i)));
             }
-            utf16 += c.len_utf16() as u32;
+            utf16 = utf16.saturating_add(to_u32(c.len_utf16()));
         }
         TextSize::new(end)
     }

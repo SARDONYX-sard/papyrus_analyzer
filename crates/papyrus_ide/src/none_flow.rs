@@ -24,6 +24,7 @@
 //! `unchecked-call-result`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::num::to_usize;
 
 use crate::{
     TextRange,
@@ -355,7 +356,7 @@ impl Flow<'_, '_> {
     }
 
     fn ty(&self, e: ExprId) -> Option<TypeRef> {
-        match self.types.types.get(e.0 as usize) {
+        match self.types.types.get(to_usize(e.0)) {
             Some(Ty::Value(t)) => Some(*t),
             _ => None,
         }

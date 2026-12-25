@@ -164,7 +164,7 @@ fn scan(root: SyntaxNode<'_>) -> Vec<(SyntaxToken<'_>, Result<(), Misplacement>)
         .filter(|t| t.kind() == SyntaxKind::LINE_COMMENT && parse(t.text()).is_some())
         .map(|tok| {
             let start = usize::from(tok.text_range().start());
-            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_start = stdx::text::line_start(text, start);
             let place = if !text[line_start..start].trim().is_empty() {
                 Err(Misplacement::AfterCode)
             } else if tok.text().trim_start_matches(';').trim_start().starts_with("#![")
@@ -184,9 +184,10 @@ fn scan(root: SyntaxNode<'_>) -> Vec<(SyntaxToken<'_>, Result<(), Misplacement>)
 /// `None` for other comments.
 pub fn normalize(comment: &str) -> Option<String> {
     let (inner, path, args) = parse(comment)?;
-    let rest = comment[comment.find(']')? + 1..].trim();
+    let (attr, rest) = comment.split_once(']')?;
+    let rest = rest.trim();
     let mut out = format!("; #{}[{path}", if inner { "!" } else { "" });
-    if comment[..comment.find(']')?].contains('(') {
+    if attr.contains('(') {
         let args: Vec<String> = args.iter().map(|a| a.replace('-', "_")).collect();
         out.push_str(&format!("({})", args.join(", ")));
     }
@@ -206,11 +207,11 @@ fn parse(comment: &str) -> Option<(bool, &str, Vec<&str>)> {
         None => (false, rest.strip_prefix("#[")?),
     };
     let body = rest[..rest.find(']')?].trim();
-    let (path, args) = match body.find('(') {
-        Some(open) => {
-            let args = body[open + 1..].strip_suffix(')')?;
+    let (path, args) = match body.split_once('(') {
+        Some((path, args)) => {
+            let args = args.strip_suffix(')')?;
             let args = args.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
-            (body[..open].trim(), args)
+            (path.trim(), args)
         }
         None => (body, Vec::new()),
     };

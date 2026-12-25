@@ -37,11 +37,12 @@ fn run(sema: &Sema<'_>, out: &mut Vec<Diagnostic>) {
 fn block(body: &Body, stmts: &[StmtId], out: &mut Vec<Diagnostic>) {
     for (i, &s) in stmts.iter().enumerate() {
         match body.stmt(s) {
-            Stmt::Return(_) if i + 1 < stmts.len() => {
-                let range =
-                    body.stmt_range(stmts[i + 1]).cover(body.stmt_range(stmts[stmts.len() - 1]));
-                out.push(Diagnostic::warning(range, CODE, "unreachable code"));
-                return;
+            Stmt::Return(_) => {
+                if let (Some(&next), Some(&last)) = (stmts.get(i.saturating_add(1)), stmts.last()) {
+                    let range = body.stmt_range(next).cover(body.stmt_range(last));
+                    out.push(Diagnostic::warning(range, CODE, "unreachable code"));
+                    return;
+                }
             }
             Stmt::If { branches, else_branch } => {
                 for (_, b) in branches {

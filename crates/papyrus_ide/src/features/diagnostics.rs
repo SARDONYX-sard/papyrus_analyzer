@@ -270,8 +270,7 @@ fn check_duplicates(sema: &Sema<'_>, out: &mut Vec<Diagnostic>) {
             out.push(Diagnostic::error(m.name_range, "builtin-redefined", message));
         }
         let key = (if callable { m.state } else { None }, m.property, category, m.name);
-        if let Some(&first) = seen.get(&key) {
-            let first = &sema.index.members[first];
+        if let Some(first) = seen.get(&key).and_then(|&i| sema.index.members.get(i)) {
             if m.kind == MemberKind::State && first.kind == MemberKind::State {
                 // The compiler merges the blocks (vanilla scripts do this);
                 // duplicate functions are reported per state above.

@@ -1,3 +1,9 @@
+# Tests fail by panicking.
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
 disallowed-types = [
   { path = "std::collections::HashMap", reason = "use FxHashMap" },
   { path = "std::collections::HashSet", reason = "use FxHashSet" },

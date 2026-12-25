@@ -20,6 +20,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use papyrus_intern::Name;
 use papyrus_parser::{SyntaxKind, TextRange, TextSize};
+use stdx::num::to_u32;
 
 /// The declarations a flag may be attached to, as a bit set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -184,52 +185,35 @@ enum Tok {
 }
 
 fn lex(text: &str) -> Vec<(Tok, TextRange)> {
-    let bytes = text.as_bytes();
+    /// The length of the start of `text` made of characters `f` accepts.
+    fn run(text: &str, f: impl Fn(char) -> bool) -> usize {
+        text.find(|c| !f(c)).unwrap_or(text.len())
+    }
+
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        let tok = match bytes[i] {
-            b if b.is_ascii_whitespace() => {
-                i += 1;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (tok, len) = match c {
+            c if c.is_ascii_whitespace() => {
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 continue;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                Tok::Comment
+            '/' if rest.starts_with("//") => (Tok::Comment, run(rest, |c| c != '\n')),
+            '/' if rest.starts_with("/*") => {
+                let end = rest.get(2..).and_then(|r| r.find("*/"));
+                (Tok::Comment, end.map_or(rest.len(), |e| e.saturating_add(4)))
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = text[i + 2..].find("*/").map_or(bytes.len(), |e| i + 2 + e + 2);
-                Tok::Comment
+            '{' => (Tok::LBrace, 1),
+            '}' => (Tok::RBrace, 1),
+            '0'..='9' => (Tok::Number, run(rest, |c| c.is_ascii_digit())),
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                (Tok::Word, run(rest, |c| c.is_ascii_alphanumeric() || c == '_'))
             }
-            b'{' => {
-                i += 1;
-                Tok::LBrace
-            }
-            b'}' => {
-                i += 1;
-                Tok::RBrace
-            }
-            b'0'..=b'9' => {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                Tok::Number
-            }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                Tok::Word
-            }
-            _ => {
-                i += text[i..].chars().next().map_or(1, char::len_utf8);
-                Tok::Unknown
-            }
+            c => (Tok::Unknown, c.len_utf8()),
         };
-        out.push((tok, TextRange::new(TextSize::new(start as u32), TextSize::new(i as u32))));
+        let start = text.len().saturating_sub(rest.len());
+        out.push((tok, TextRange::at(TextSize::new(to_u32(start)), TextSize::new(to_u32(len)))));
+        rest = rest.get(len..).unwrap_or_default();
     }
     out
 }
@@ -240,13 +224,12 @@ pub fn parse_flags(text: &str) -> (Vec<FlagDef>, Vec<FlagError>) {
     let mut defs: Vec<FlagDef> = Vec::new();
     let mut errors = Vec::new();
     let mut docs: Vec<TextRange> = Vec::new();
-    let mut i = 0;
+    let mut i = 0_usize;
     let err = |errors: &mut Vec<FlagError>, range, message: &str| {
         errors.push(FlagError { range, message: message.to_owned() });
     };
 
-    while i < tokens.len() {
-        let (tok, range) = tokens[i];
+    while let Some(&(tok, range)) = tokens.get(i) {
         let word = &text[range];
         match tok {
             Tok::Comment => {
@@ -256,14 +239,14 @@ pub fn parse_flags(text: &str) -> (Vec<FlagDef>, Vec<FlagError>) {
                     docs.clear();
                 }
                 docs.push(range);
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
             Tok::Word if word.eq_ignore_ascii_case("Flag") => {}
             _ => {
                 err(&mut errors, range, "expected `Flag <name> <index>`");
                 docs.clear();
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
         }
@@ -278,21 +261,21 @@ pub fn parse_flags(text: &str) -> (Vec<FlagDef>, Vec<FlagError>) {
             _ => String::new(),
         };
         docs.clear();
-        i += 1;
+        i = i.saturating_add(1);
 
         let Some(&(Tok::Word, name_range)) = tokens.get(i) else {
             err(&mut errors, TextRange::empty(range.end()), "expected a flag name");
             continue;
         };
-        i += 1;
-        let index = match tokens.get(i) {
+        i = i.saturating_add(1);
+        let (index, mut end) = match tokens.get(i) {
             Some(&(Tok::Number, r)) => {
-                i += 1;
+                i = i.saturating_add(1);
                 let value: u32 = text[r].parse().unwrap_or(u32::MAX);
                 if value > 31 {
                     err(&mut errors, r, "flag index must be between 0 and 31");
                 }
-                value
+                (value, r.end())
             }
             _ => {
                 err(&mut errors, TextRange::empty(name_range.end()), "expected a flag index");
@@ -301,14 +284,13 @@ pub fn parse_flags(text: &str) -> (Vec<FlagDef>, Vec<FlagError>) {
         };
 
         let mut targets = FlagTargets::default();
-        let mut end = tokens[i - 1].1.end();
         if let Some(&(Tok::LBrace, _)) = tokens.get(i) {
-            i += 1;
+            i = i.saturating_add(1);
             loop {
                 match tokens.get(i) {
                     Some(&(Tok::RBrace, r)) => {
                         end = r.end();
-                        i += 1;
+                        i = i.saturating_add(1);
                         break;
                     }
                     Some(&(Tok::Word, r)) if !text[r].eq_ignore_ascii_case("Flag") => {
@@ -321,9 +303,9 @@ pub fn parse_flags(text: &str) -> (Vec<FlagDef>, Vec<FlagError>) {
                             ),
                         }
                         end = r.end();
-                        i += 1;
+                        i = i.saturating_add(1);
                     }
-                    Some(&(Tok::Comment, _)) => i += 1,
+                    Some(&(Tok::Comment, _)) => i = i.saturating_add(1),
                     _ => {
                         err(&mut errors, TextRange::empty(end), "expected `}`");
                         break;

@@ -14,6 +14,7 @@ use papyrus_parser::{
     SyntaxKind, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
 
 use super::{
     def_at,
@@ -170,14 +171,14 @@ fn family(sema: &Sema<'_>, def: Def) -> Vec<Def> {
     if let Some(script) = script {
         for (f, idx) in sema.chain(script).skip(1) {
             if let Some(i) = idx.members.iter().position(|o| same(o, m)) {
-                top = (f, i as u32);
+                top = (f, to_u32(i));
             }
         }
     }
     let mut out = vec![Def::Member { file: top.0, index: top.1 }];
     // Every override below it, in all child scripts.
     for o in overrides::overridden(ws, top.0) {
-        if o.name_range != ws.file(top.0).index.members[top.1 as usize].name_range {
+        if o.name_range != ws.file(top.0).index.member(top.1).name_range {
             continue;
         }
         for t in o.by {
@@ -185,7 +186,7 @@ fn family(sema: &Sema<'_>, def: Def) -> Vec<Def> {
             if let Some(i) =
                 ws.file(f).index.members.iter().position(|c| c.name_range == t.focus_range)
             {
-                out.push(Def::Member { file: f, index: i as u32 });
+                out.push(Def::Member { file: f, index: to_u32(i) });
             }
         }
     }
@@ -195,7 +196,7 @@ fn family(sema: &Sema<'_>, def: Def) -> Vec<Def> {
         let Def::Member { file: f, .. } = *d else { continue };
         for (i, s) in ws.file(f).index.members.iter().enumerate() {
             if s.state.is_some() && s.is_callable() && s.property.is_none() && s.name == m.name {
-                states.push(Def::Member { file: f, index: i as u32 });
+                states.push(Def::Member { file: f, index: to_u32(i) });
             }
         }
     }
@@ -221,19 +222,19 @@ fn param_forms(sema: &Sema<'_>, def: Def) -> Vec<Def> {
     match def {
         Def::Local { file, range, kind: LocalKind::Parameter, name, .. } => {
             // The function declaring the parameter.
-            let index = sema.ws.file(file).index.members.iter().position(|m| {
+            let members = &sema.ws.file(file).index.members;
+            let declaring = members.iter().enumerate().find(|(_, m)| {
                 m.full_range.contains_range(range) && m.params.iter().any(|p| p.name == name)
             });
-            let Some(member) = index else { return Vec::new() };
-            let m = &sema.ws.file(file).index.members[member];
+            let Some((member, m)) = declaring else { return Vec::new() };
             let Some(param) = m.params.iter().position(|p| p.name == name) else {
                 return Vec::new();
             };
-            vec![Def::Param { file, member: member as u32, param: param as u32 }]
+            vec![Def::Param { file, member: to_u32(member), param: to_u32(param) }]
         }
         Def::Param { file, member, param } => {
             let m = sema.member(file, member);
-            let p = &m.params[param as usize];
+            let p = m.param(param);
             // The declaring name, from the syntax of the declaring file.
             let Some(src) = crate::sema::FileSource::load(sema.ws, file) else { return Vec::new() };
             let other = src.sema(sema.ws, file);
@@ -247,7 +248,7 @@ fn param_forms(sema: &Sema<'_>, def: Def) -> Vec<Def> {
                         .is_some_and(|nm| nm.syntax().text_range() == m.name_range)
                 })
                 .and_then(|n| n.children().find_map(ast::ParamList::cast))
-                .and_then(|l| l.params().nth(param as usize))
+                .and_then(|l| l.params().nth(to_usize(param)))
                 .and_then(|p| p.name())
                 .map(|n| n.syntax().text_range());
             let Some(range) = range else { return Vec::new() };

@@ -53,20 +53,20 @@ impl Disasm<'_, '_> {
     /// A line starting a block: the following lines are indented.
     fn open(&mut self, text: fmt::Arguments<'_>) {
         self.line(text);
-        self.indent += 1;
+        self.indent = self.indent.saturating_add(1);
     }
 
     /// The line ending a block.
     fn close(&mut self, text: &str) {
-        self.indent -= 1;
+        self.indent = self.indent.saturating_sub(1);
         self.line(format_args!("{text}"));
     }
 
     /// `labelN:`, one level left of the code.
     fn label(&mut self, n: usize) {
-        self.indent -= 1;
+        self.indent = self.indent.saturating_sub(1);
         self.line(format_args!("label{n}:"));
-        self.indent += 1;
+        self.indent = self.indent.saturating_add(1);
     }
 }
 
@@ -255,7 +255,7 @@ pub fn jump_target(index: usize, ins: &Instruction) -> Option<usize> {
         (OpCode::JmpT | OpCode::JmpF, [_, VariableValue::Integer(o)]) => *o,
         _ => return None,
     };
-    usize::try_from(index as i64 + offset as i64).ok()
+    index.checked_add_signed(isize::try_from(offset).ok()?)
 }
 
 /// Whether argument `n` of an instruction is a jump offset: `jmp offset`,

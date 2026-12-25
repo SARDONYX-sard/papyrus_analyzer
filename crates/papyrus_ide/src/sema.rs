@@ -18,6 +18,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxNode, SyntaxTree, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use crate::{
     FileId, Workspace,
@@ -299,7 +300,7 @@ const MAX_CHAIN: usize = 64;
 impl<'a> Sema<'a> {
     /// The member at `index` of `file`.
     pub fn member(&self, file: FileId, index: u32) -> &'a Member {
-        &self.ws.file(file).index.members[index as usize]
+        self.ws.file(file).index.member(index)
     }
 
     /// The name of the current script.
@@ -331,10 +332,10 @@ impl<'a> Sema<'a> {
     /// makes "unresolved member" diagnostics trustworthy.
     pub fn chain_is_complete(&self, script: Name) -> bool {
         let mut last = None;
-        let mut len = 0;
+        let mut len = 0_usize;
         for (_, index) in self.chain(script) {
             last = Some(index);
-            len += 1;
+            len = len.saturating_add(1);
         }
         match last {
             Some(index) => len < MAX_CHAIN && index.extends.is_none(),
@@ -351,7 +352,7 @@ impl<'a> Sema<'a> {
                 other => other,
             };
             if let Some(i) = index.find(name, |m| want.accepts(m)) {
-                return Some((file, i as u32));
+                return Some((file, to_u32(i)));
             }
         }
         None
@@ -393,7 +394,7 @@ impl<'a> Sema<'a> {
                 };
                 let member = self.member(file, index);
                 let param = member.params.iter().position(|p| p.name == name)?;
-                Some(Def::Param { file, member: index, param: param as u32 })
+                Some(Def::Param { file, member: index, param: to_u32(param) })
             }
             _ if is_callee(node) => self.resolve_function(name),
             _ => self.resolve_value(name, node),
@@ -419,7 +420,7 @@ impl<'a> Sema<'a> {
                 return Some(Def::Member { file, index });
             }
         } else if let Some(i) = self.index.find(name, |m| m.is_callable()) {
-            return Some(Def::Member { file: self.file, index: i as u32 });
+            return Some(Def::Member { file: self.file, index: to_u32(i) });
         }
         if let Some(b) = Builtin::lookup(&Builtin::SCRIPT, name.as_str()) {
             return Some(Def::Builtin(b, None));
@@ -428,7 +429,7 @@ impl<'a> Sema<'a> {
             let Some(file) = self.ws.script_near(import, self.file) else { continue };
             let index = &self.ws.file(file).index;
             if let Some(i) = index.find(name, |m| m.is_callable() && m.is_global()) {
-                return Some(Def::Member { file, index: i as u32 });
+                return Some(Def::Member { file, index: to_u32(i) });
             }
         }
         None
@@ -444,7 +445,7 @@ impl<'a> Sema<'a> {
             None => self
                 .index
                 .find(name, |m| matches!(m.kind, MemberKind::Property | MemberKind::Variable))
-                .map(|i| (self.file, i as u32)),
+                .map(|i| (self.file, to_u32(i))),
         };
         if let Some((file, index)) = own {
             return Some(Def::Member { file, index });
@@ -606,7 +607,7 @@ impl<'a> Sema<'a> {
             Def::Local { ty, .. } => ty.map(Ty::Value),
             Def::Member { file, index } => self.member(file, index).ty.map(Ty::Value),
             Def::Param { file, member, param } => {
-                self.member(file, member).params[param as usize].ty.map(Ty::Value)
+                self.member(file, member).param(param).ty.map(Ty::Value)
             }
             Def::Script { file } => self.ws.file(file).index.name.map(Ty::Static),
             Def::Builtin(b, _) => b.ty().map(Ty::Value),
@@ -713,7 +714,7 @@ impl<'a> Sema<'a> {
                             MemberKind::State => false,
                         };
                         if ok {
-                            push(MemberItem::Member(file, i as u32, m), &mut out);
+                            push(MemberItem::Member(file, to_u32(i), m), &mut out);
                         }
                     }
                 }
@@ -725,7 +726,7 @@ impl<'a> Sema<'a> {
                 for (file, index) in self.chain(script).take(1) {
                     for (i, m) in index.empty_state_members() {
                         if m.kind == MemberKind::Function && m.is_global() {
-                            push(MemberItem::Member(file, i as u32, m), &mut out);
+                            push(MemberItem::Member(file, to_u32(i), m), &mut out);
                         }
                     }
                 }

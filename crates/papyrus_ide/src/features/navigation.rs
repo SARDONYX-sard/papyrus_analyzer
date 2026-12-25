@@ -5,6 +5,7 @@ use papyrus_parser::{
     SyntaxKind, SyntaxNode, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
 
 use super::{decl_def, def_at, def_location, with_sema};
 use crate::{
@@ -110,12 +111,12 @@ pub fn goto_declaration(ws: &Workspace, file: FileId, offset: TextSize) -> Vec<N
         if member.state.is_some()
             && let Some(i) = index_of(f).members.iter().position(same)
         {
-            return def_location(sema, Def::Member { file: f, index: i as u32 });
+            return def_location(sema, Def::Member { file: f, index: to_u32(i) });
         }
         let script = index_of(f).name?;
         sema.chain(script).skip(1).find_map(|(pf, idx)| {
             let i = idx.members.iter().position(same)?;
-            def_location(sema, Def::Member { file: pf, index: i as u32 })
+            def_location(sema, Def::Member { file: pf, index: to_u32(i) })
         })
     })
     .flatten();
@@ -195,7 +196,8 @@ pub fn flag_references(
 ) -> Vec<(NavFile, TextRange)> {
     let flags = ws.flag_table(table);
     let Some(i) = flags.def_at(offset) else { return Vec::new() };
-    find_references(ws, None, Def::Flag(table, i as u32), flags.defs[i].name, include_declaration)
+    let Some(def) = flags.defs.get(i) else { return Vec::new() };
+    find_references(ws, None, Def::Flag(table, to_u32(i)), def.name, include_declaration)
 }
 
 /// The references to `def`, among what `from` may know ([`Workspace::files_from`]);
@@ -272,8 +274,9 @@ pub(crate) fn find_references(
     if let Def::Flag(table, i) = def
         && include_declaration
         && ws.flag_table(table).path.is_some()
+        && let Some(def) = ws.flag_table(table).defs.get(to_usize(i))
     {
-        out.push((NavFile::Flags(table), ws.flag_table(table).defs[i as usize].name_range));
+        out.push((NavFile::Flags(table), def.name_range));
     }
     out.sort_by_key(|&(f, r)| (f, r.start()));
     out.dedup();
@@ -284,7 +287,7 @@ pub(crate) fn find_references(
 /// `Import` brings to any script.
 fn reached_through_extends(ws: &Workspace, def: Def) -> Option<FileId> {
     let Def::Member { file, index } = def else { return None };
-    let member = &ws.file(file).index.members[index as usize];
+    let member = ws.file(file).index.member(index);
     (member.kind != MemberKind::Function || !member.is_global()).then_some(file)
 }
 
@@ -309,14 +312,15 @@ fn extends_or_is(ws: &Workspace, file: FileId, script: FileId) -> bool {
 /// not extending the declaring one need to name it: `akOther.Name`, `"Name"`.
 fn has_qualified_name(text: &str, needle_lower: &str) -> bool {
     let (bytes, n) = (text.as_bytes(), needle_lower.as_bytes());
-    if n.is_empty() || bytes.len() < n.len() {
+    if n.is_empty() {
         return false;
     }
-    (1..=bytes.len() - n.len()).any(|start| {
-        bytes[start..start + n.len()].iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b) && {
+    bytes.windows(n.len()).enumerate().skip(1).any(|(start, word)| {
+        word.eq_ignore_ascii_case(n) && {
             // `akOther . Name`, or `.` then `\` and a new line.
-            let before = bytes[..start]
+            let before = bytes
                 .iter()
+                .take(start)
                 .rev()
                 .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\\'));
             matches!(before, Some(b'.' | b'"'))
@@ -328,7 +332,7 @@ fn is_declaration(ws: &Workspace, def: Def, file: FileId, range: TextRange) -> b
     match def {
         Def::Local { range: r, file: f, .. } => f == file && r == range,
         Def::Member { file: f, index } => {
-            f == file && ws.file(f).index.members[index as usize].name_range == range
+            f == file && ws.file(f).index.member(index).name_range == range
         }
         Def::Script { file: f } => f == file && ws.file(f).index.name_range == Some(range),
         Def::Param { .. } | Def::Builtin(..) | Def::Flag(..) | Def::LanguageFlag(_) => false,
@@ -339,10 +343,10 @@ pub(crate) fn def_name(sema: &Sema<'_>, def: Def) -> Option<Name> {
     Some(match def {
         Def::Local { name, .. } => name,
         Def::Member { file, index } => sema.member(file, index).name,
-        Def::Param { file, member, param } => sema.member(file, member).params[param as usize].name,
+        Def::Param { file, member, param } => sema.member(file, member).param(param).name,
         Def::Script { file } => sema.ws.file(file).index.name?,
         Def::Builtin(b, _) => Name::new(b.name()),
-        Def::Flag(table, i) => sema.ws.flag_table(table).defs.get(i as usize)?.name,
+        Def::Flag(table, i) => sema.ws.flag_table(table).defs.get(to_usize(i))?.name,
         Def::LanguageFlag(kind) => Name::new(super::language_flag_docs(kind).0),
     })
 }

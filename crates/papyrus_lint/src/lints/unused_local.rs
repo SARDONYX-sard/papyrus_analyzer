@@ -63,19 +63,20 @@ fn unread_locals(body: &Body) -> Vec<LocalId> {
     let mut targets = vec![false; body.exprs.len()];
     for (stmt, _) in &body.stmts {
         if let Stmt::Assign { op: None, target, .. } = stmt {
-            targets[target.0 as usize] = true;
+            crate::set(&mut targets, target.0);
         }
     }
-    for (i, (expr, _)) in body.exprs.iter().enumerate() {
-        if let Expr::Local(LocalId(l)) = expr
-            && !targets[i]
+    for ((expr, _), is_target) in body.exprs.iter().zip(targets) {
+        if let Expr::Local(local) = expr
+            && !is_target
         {
-            read[*l as usize] = true;
+            crate::set(&mut read, local.0);
         }
     }
-    (0..body.locals.len())
-        .filter(|&l| !body.locals[l].is_param && !read[l])
-        .map(|l| LocalId(l as u32))
+    (0..)
+        .zip(body.locals.iter().zip(read))
+        .filter(|(_, (local, read))| !local.is_param && !read)
+        .map(|(l, _)| LocalId(l))
         .collect()
 }
 

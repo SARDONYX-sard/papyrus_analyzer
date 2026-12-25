@@ -5,6 +5,7 @@ use papyrus_parser::{
     SyntaxKind, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
 
 use super::{docs_in, with_sema};
 use crate::{FileId, Workspace, index::render_param, sema::Def};
@@ -42,7 +43,8 @@ pub fn signature_help(ws: &Workspace, file: FileId, offset: TextSize) -> Option<
             .syntax()
             .child_tokens()
             .filter(|t| t.kind() == SyntaxKind::COMMA && t.text_range().start() < offset)
-            .count() as u32;
+            .count();
+        let commas = to_u32(commas);
         // A named argument selects its parameter by name.
         let named = arg_list
             .args()
@@ -91,20 +93,20 @@ pub fn signature_help(ws: &Workspace, file: FileId, offset: TextSize) -> Option<
             if i > 0 {
                 label.push_str(", ");
             }
-            let start = label.len() as u32;
+            let start = to_u32(label.len());
             label.push_str(p);
-            ranges.push((start, label.len() as u32));
+            ranges.push((start, to_u32(label.len())));
         }
         label.push(')');
 
         let active = match named {
-            Some(name) => names.iter().position(|&n| n == name).map(|i| i as u32),
+            Some(name) => names.iter().position(|&n| n == name).map(to_u32),
             None => Some(commas),
         };
         Some(SignatureHelp {
             label,
             params: ranges,
-            active_param: active.filter(|&a| (a as usize) < params.len()),
+            active_param: active.filter(|&a| (to_usize(a)) < params.len()),
             documentation: docs,
         })
     })

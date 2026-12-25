@@ -1,20 +1,28 @@
 //! Helpers missing from the standard library, without dependencies and
 //! without any knowledge of Papyrus.
 
+pub mod num;
+pub mod text;
+
 /// The Levenshtein distance of `a` and `b`, in characters.
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = diagonal + usize::from(ca != cb);
-            diagonal = row[j + 1];
-            row[j + 1] = cost.min(row[j] + 1).min(row[j + 1] + 1);
+    // The distances of the start of `a` read so far to `b` up to each character;
+    // `first` is the one to nothing.
+    let mut row: Vec<usize> = (1..=b.len()).collect();
+    let mut first = 0_usize;
+    for ca in a.chars() {
+        let mut diagonal = first;
+        first = first.saturating_add(1);
+        let mut left = first;
+        for (above, &cb) in row.iter_mut().zip(&b) {
+            let cost = diagonal.saturating_add(usize::from(ca != cb));
+            diagonal = *above;
+            left = cost.min(left.saturating_add(1)).min(above.saturating_add(1));
+            *above = left;
         }
     }
-    row[b.len()]
+    row.last().copied().unwrap_or(first)
 }
 
 /// The `candidates` closest to `word`, ignoring ASCII case, without
@@ -27,7 +35,7 @@ pub fn closest_matches<'a>(
     let word = word.to_ascii_lowercase();
     let limit = (word.chars().count() / 3).max(1);
     let mut best = Vec::new();
-    let mut best_distance = limit + 1;
+    let mut best_distance = limit.saturating_add(1);
     for candidate in candidates {
         let distance = edit_distance(&word, &candidate.to_ascii_lowercase());
         if distance < best_distance {
@@ -89,13 +97,18 @@ fn pattern_matches(pattern: &str, path: &[String]) -> bool {
         segments.insert(0, "**");
     }
     let last = path.len().saturating_sub(usize::from(directories_only));
-    (1..=last).any(|n| segments_match(&segments, &path[..n]))
+    (1..=last).any(|n| path.get(..n).is_some_and(|path| segments_match(&segments, path)))
+}
+
+/// `items`, then without its first one, ..., then nothing.
+fn tails<T>(items: &[T]) -> impl Iterator<Item = &[T]> {
+    (0..=items.len()).filter_map(|skip| items.get(skip..))
 }
 
 fn segments_match(segments: &[&str], path: &[String]) -> bool {
     match segments.split_first() {
         None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
+        Some((&"**", rest)) => tails(path).any(|tail| segments_match(rest, tail)),
         Some((first, rest)) => path
             .split_first()
             .is_some_and(|(name, tail)| name_matches(first, name) && segments_match(rest, tail)),
@@ -106,9 +119,10 @@ fn name_matches(glob: &str, name: &str) -> bool {
     fn go(glob: &[char], name: &[char]) -> bool {
         match glob.split_first() {
             None => name.is_empty(),
-            Some(('*', rest)) => (0..=name.len()).any(|skip| go(rest, &name[skip..])),
-            Some(('?', rest)) => !name.is_empty() && go(rest, &name[1..]),
-            Some((c, rest)) => name.first() == Some(c) && go(rest, &name[1..]),
+            Some(('*', rest)) => tails(name).any(|tail| go(rest, tail)),
+            Some((c, rest)) => name
+                .split_first()
+                .is_some_and(|(first, tail)| (*c == '?' || c == first) && go(rest, tail)),
         }
     }
     go(&glob.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>())
@@ -146,14 +160,26 @@ pub fn parse_unix_time(text: &str) -> Result<i64, String> {
     if hh > 23 || mm > 59 || ss > 59 {
         return Err(bad());
     }
-    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant).
-    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * m + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Ok(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+    unix_time([y, m, d], [hh, mm, ss]).ok_or_else(bad)
+}
+
+/// The seconds from 1970 to a valid UTC date and time; `None` past the range of
+/// an `i64`.
+fn unix_time([y, m, d]: [i64; 3], [hh, mm, ss]: [i64; 3]) -> Option<i64> {
+    /// `a * b + c`
+    fn mul_add(a: i64, b: i64, c: i64) -> Option<i64> {
+        a.checked_mul(b)?.checked_add(c)
+    }
+    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant). The
+    // years start in March: leap days are at the end.
+    let (y, m) =
+        if m <= 2 { (y.checked_sub(1)?, m.checked_add(9)?) } else { (y, m.checked_sub(3)?) };
+    let (era, year_of_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let day_of_year = (mul_add(153, m, 2)? / 5).checked_add(d)?.checked_sub(1)?;
+    let leap_days = (year_of_era / 4).checked_sub(year_of_era / 100)?;
+    let day_of_era = mul_add(year_of_era, 365, leap_days)?.checked_add(day_of_year)?;
+    let days = mul_add(era, 146_097, day_of_era)?.checked_sub(719_468)?;
+    mul_add(mul_add(mul_add(days, 24, hh)?, 60, mm)?, 60, ss)
 }
 
 #[cfg(test)]
@@ -213,6 +239,15 @@ mod tests {
         let mut here = PathExcludes::default();
         here.add(&std::env::current_dir().unwrap(), "X.psc");
         assert!(here.matches(Path::new("./a/X.psc")));
+    }
+
+    #[test]
+    fn unix_times() {
+        assert_eq!(parse_unix_time("1970-01-01"), Ok(0));
+        assert_eq!(parse_unix_time("2024-02-29T12:34:56Z"), Ok(1_709_210_096));
+        assert_eq!(parse_unix_time("2000-03-01 00:00:01"), Ok(951_868_801));
+        assert!(parse_unix_time("2023-02-29").is_err());
+        assert!(parse_unix_time("9000000000000000000-01-01").is_err(), "out of range");
     }
 
     #[test]

@@ -129,6 +129,15 @@ where
         dwFileDateLS: u32,
     }
 
+    fn high(n: u32) -> u16 {
+        let [a, b, ..] = n.to_be_bytes();
+        u16::from_be_bytes([a, b])
+    }
+    fn low(n: u32) -> u16 {
+        let [.., a, b] = n.to_be_bytes();
+        u16::from_be_bytes([a, b])
+    }
+
     let wide: Vec<u16> =
         path.as_ref().as_os_str().encode_wide().chain(core::iter::once(0)).collect();
 
@@ -139,7 +148,7 @@ where
             return Err(VersionError);
         }
 
-        let mut data = vec![0_u8; size as usize];
+        let mut data = vec![0_u8; usize::try_from(size).map_err(|_| VersionError)?];
         if GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
             return Err(VersionError);
         }
@@ -153,16 +162,16 @@ where
             return Err(VersionError);
         }
 
-        let info = &*(lp_buffer as *const VS_FIXEDFILEINFO);
+        let info = &*lp_buffer.cast::<VS_FIXEDFILEINFO>();
         if info.dwSignature != 0xFEEF04BD {
             return Err(VersionError);
         }
 
         Ok(Version {
-            major: (info.dwFileVersionMS >> 16) as u16,
-            minor: (info.dwFileVersionMS & 0xFFFF) as u16,
-            patch: (info.dwFileVersionLS >> 16) as u16,
-            build: (info.dwFileVersionLS & 0xFFFF) as u16,
+            major: high(info.dwFileVersionMS),
+            minor: low(info.dwFileVersionMS),
+            patch: high(info.dwFileVersionLS),
+            build: low(info.dwFileVersionLS),
         })
     }
 }

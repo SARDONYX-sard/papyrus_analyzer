@@ -21,6 +21,7 @@ mimalloc = ["dep:mimalloc"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
+stdx.workspace = true
 papyrus_compiler.workspace   = true
 papyrus_decompiler.workspace = true
 papyrus_fmt.workspace        = true

@@ -511,7 +511,7 @@ fn resolve_dependencies(
                     }
                 }
             }
-            let (dep_sources, dep_deps) = &known[&dep];
+            let Some((dep_sources, dep_deps)) = known.get(&dep) else { continue };
             sources.extend(
                 dep_sources.iter().filter(|s| !sources.contains(*s)).cloned().collect::<Vec<_>>(),
             );

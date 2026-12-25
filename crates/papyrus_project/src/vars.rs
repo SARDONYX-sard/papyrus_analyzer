@@ -181,11 +181,10 @@ impl Variables {
             out.push_str(&home);
             rest = after;
         }
-        while let Some(start) = rest.find("${") {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + 2..];
-            let end = after.find('}').ok_or("unterminated `${` in value")?;
-            let name = after[..end].trim();
+        while let Some((before, reference)) = rest.split_once("${") {
+            out.push_str(before);
+            let (name, after) = reference.split_once('}').ok_or("unterminated `${` in value")?;
+            let name = name.trim();
             if stack.iter().any(|s| s == name) || stack.len() >= MAX_DEPTH {
                 return Err(format!("variable `{name}` refers to itself"));
             }
@@ -195,7 +194,7 @@ impl Variables {
             stack.pop();
             out.push_str(&value);
             used.insert(name.to_owned(), (value, source));
-            rest = &after[end + 1..];
+            rest = after;
         }
         out.push_str(rest);
         Ok(out)

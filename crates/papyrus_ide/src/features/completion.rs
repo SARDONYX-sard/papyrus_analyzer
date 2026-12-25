@@ -15,6 +15,8 @@ use papyrus_parser::{
     SyntaxKind, SyntaxToken, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
+use stdx::text::line_start;
 
 use super::{in_body, member_kind_label, with_sema};
 use crate::{
@@ -111,7 +113,7 @@ pub fn completions(ws: &Workspace, file: FileId, offset: TextSize) -> Completion
 
 /// Loads the documentation of a member, for lazily resolved items.
 pub fn member_docs(ws: &Workspace, file: FileId, index: u32) -> Option<String> {
-    let member = ws.file(file).index.members.get(index as usize)?;
+    let member = ws.file(file).index.members.get(to_usize(index))?;
     let src = FileSource::load(ws, file)?;
     let docs = crate::index::render_docs(src.text(), &member.docs);
     (!docs.is_empty()).then_some(docs)
@@ -235,7 +237,11 @@ impl<'s, 'a> Ctx<'s, 'a> {
                 }
                 seen.push(decl.name);
                 let signature = self.sema.member(decl.file, decl.index).signature();
-                let item = self.push(decl.name.as_str(), CompletionKind::Event, decl.distance + 1);
+                let item = self.push(
+                    decl.name.as_str(),
+                    CompletionKind::Event,
+                    decl.distance.saturating_add(1),
+                );
                 item.replace_range = event.name_range;
                 item.detail = Some(signature);
             }
@@ -314,7 +320,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
     ) -> &mut CompletionItem {
         let label = label.into();
         let sort_text = format!("{sort}{}", label.to_ascii_lowercase());
-        self.out.items.push(CompletionItem {
+        self.out.items.push_mut(CompletionItem {
             label,
             kind,
             detail: None,
@@ -323,8 +329,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
             replace_range: self.replace_range,
             sort_text,
             resolve: None,
-        });
-        self.out.items.last_mut().unwrap()
+        })
     }
 
     fn push_member(&mut self, file: FileId, index: u32, m: &Member, sort: u8) {
@@ -401,7 +406,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
             for (file, index) in sema.chain(script).take(1) {
                 for (i, m) in index.empty_state_members() {
                     if m.is_callable() && m.is_global() {
-                        self.push_member(file, i as u32, m, 1);
+                        self.push_member(file, to_u32(i), m, 1);
                     }
                 }
             }
@@ -412,7 +417,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
             let index = &sema.ws.file(file).index;
             for (i, m) in index.empty_state_members() {
                 if m.is_callable() && m.is_global() {
-                    self.push_member(file, i as u32, m, 2);
+                    self.push_member(file, to_u32(i), m, 2);
                 }
             }
         }
@@ -439,7 +444,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
     fn add_snippets(&mut self, context: super::snippets::SnippetContext) {
         let text = self.sema.text;
         let start = usize::from(self.replace_range.start());
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_start = line_start(text, start);
         if !text[line_start..start].trim().is_empty() {
             return;
         }
@@ -565,7 +570,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
                 item.detail =
                     Some(format!("{} of {}", member_kind_label(m.kind), index.name_str()));
                 item.snippet = Some(snippet);
-                item.resolve = (!m.docs.is_empty()).then_some((file, i as u32));
+                item.resolve = (!m.docs.is_empty()).then_some((file, to_u32(i)));
             }
         }
     }
@@ -587,7 +592,7 @@ pub fn flag_file_completions(flags: &FlagTable, offset: TextSize) -> Completions
     let before = &text[..offset];
 
     // No completion inside comments.
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line_start = before.rfind('\n').map_or(0, |i| i.saturating_add(1));
     let in_block_comment =
         before.rfind("/*").is_some_and(|open| before[open..].find("*/").is_none());
     if before[line_start..].contains("//") || in_block_comment {
@@ -601,7 +606,7 @@ pub fn flag_file_completions(flags: &FlagTable, offset: TextSize) -> Completions
         .last()
         .map_or(offset, |(i, _)| i);
     let replace_range =
-        TextRange::new(TextSize::new(word_start as u32), TextSize::new(offset as u32));
+        TextRange::new(TextSize::new(to_u32(word_start)), TextSize::new(to_u32(offset)));
     let item =
         |label: &str, kind, detail: &str, snippet: Option<String>, sort: &str| CompletionItem {
             label: label.to_owned(),
@@ -625,7 +630,7 @@ pub fn flag_file_completions(flags: &FlagTable, offset: TextSize) -> Completions
     if in_braces {
         // The whole `{ ... }` block, also after the cursor.
         let start = open.unwrap_or(0);
-        let end = text[offset..].find('}').map_or(text.len(), |i| offset + i);
+        let end = text[offset..].find('}').map_or(text.len(), |i| offset.saturating_add(i));
         let listed = format!("{}{}", &text[start..word_start], &text[offset..end]);
         for (target, detail) in [
             ("Script", "the script header"),

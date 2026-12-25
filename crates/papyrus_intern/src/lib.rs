@@ -60,8 +60,7 @@ impl Symbol {
         // Most identifiers are short; fold them on the stack to avoid allocating
         // for lookups of strings that are already interned.
         let mut buf = [0u8; 64];
-        if s.len() <= buf.len() {
-            let buf = &mut buf[..s.len()];
+        if let Some(buf) = buf.get_mut(..s.len()) {
             buf.copy_from_slice(s.as_bytes());
             buf.make_ascii_lowercase();
             // ASCII lowercasing keeps the buffer valid UTF-8.
@@ -166,8 +165,8 @@ impl fmt::Display for Name {
 #[derive(Default)]
 struct Inner {
     map: FxHashMap<&'static str, Symbol>,
-    /// How many strings [`Interner::strings`] holds.
-    len: usize,
+    /// The number of the last symbol.
+    last: u32,
 }
 
 struct Interner {
@@ -186,9 +185,9 @@ fn interner() -> &'static Interner {
     })
 }
 
-/// An append-only array readable without lock: chunk `k` holds the
-/// `2^k` strings from index `2^k - 1`, allocated when the first one is
-/// added; added strings never move.
+/// An append-only array readable without lock: chunk `k` holds the strings of
+/// the `2^k` symbols from number `2^k`, allocated when the first one is added;
+/// added strings never move.
 struct Strings {
     chunks: [OnceLock<Box<[OnceLock<&'static str>]>>; 32],
 }
@@ -200,24 +199,38 @@ impl Default for Strings {
 }
 
 impl Strings {
-    /// The chunk and the position in it of the string `index`.
-    fn place(index: usize) -> (usize, usize) {
-        let chunk = (usize::BITS - 1 - (index + 1).leading_zeros()) as usize;
-        (chunk, index + 1 - (1 << chunk))
+    /// The chunk and the position in it of the string of `sym`.
+    fn place(sym: Symbol) -> (usize, usize) {
+        let chunk = sym.0.ilog2();
+        // Without its highest bit, the number of the symbol is the position.
+        let at = sym.0.get() ^ 1_u32.wrapping_shl(chunk);
+        (index(chunk), index(at))
     }
 
-    /// Adds the string `index`; under the write lock, one at a time.
-    fn set(&self, index: usize, s: &'static str) {
-        let (chunk, at) = Strings::place(index);
-        let slots = self.chunks[chunk]
-            .get_or_init(|| (0..1usize << chunk).map(|_| OnceLock::new()).collect());
-        let _ = slots[at].set(s);
+    /// Adds the string of `sym`; under the write lock, one at a time.
+    fn set(&self, sym: Symbol, s: &'static str) {
+        let (chunk, at) = Strings::place(sym);
+        let Some(slots) = self.chunks.get(chunk) else { return };
+        let len = 1_usize.checked_shl(sym.0.ilog2()).unwrap_or(0);
+        let slots = slots.get_or_init(|| (0..len).map(|_| OnceLock::new()).collect());
+        if let Some(slot) = slots.get(at) {
+            let _ = slot.set(s);
+        }
     }
 
-    fn get(&self, index: usize) -> &'static str {
-        let (chunk, at) = Strings::place(index);
-        self.chunks[chunk].get().and_then(|slots| slots[at].get()).expect("interned symbol")
+    /// The string of `sym`: a symbol exists only once its string is set.
+    fn get(&self, sym: Symbol) -> &'static str {
+        let (chunk, at) = Strings::place(sym);
+        (self.chunks.get(chunk).and_then(OnceLock::get))
+            .and_then(|slots| slots.get(at)?.get())
+            .copied()
+            .unwrap_or_default()
     }
+}
+
+/// `n` as an index: past the end of everything if it does not fit.
+fn index(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 impl Interner {
@@ -249,16 +262,16 @@ impl Interner {
 
         let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
         // Stored before the symbol exists: whoever gets it can read it.
-        self.strings.set(inner.len, leaked);
-        inner.len += 1;
-        let index = u32::try_from(inner.len).expect("interner overflow");
-        let sym = Symbol(NonZeroU32::new(index).expect("index starts at 1"));
+        inner.last = inner.last.saturating_add(1);
+        // Four billion distinct names do not fit in the memory: never `MAX` twice.
+        let sym = Symbol(NonZeroU32::new(inner.last).unwrap_or(NonZeroU32::MIN));
+        self.strings.set(sym, leaked);
         inner.map.insert(leaked, sym);
         sym
     }
 
     fn resolve(&self, sym: Symbol) -> &'static str {
-        self.strings.get(sym.0.get() as usize - 1)
+        self.strings.get(sym)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {

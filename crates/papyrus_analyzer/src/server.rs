@@ -38,6 +38,7 @@ use lsp_types::{
 use papyrus_ide::{FileId, Origin, ScriptIndex, Workspace};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use stdx::num::{to_u16, to_u32, to_u64, u64_to_f64};
 
 use crate::{
     config::{CliOptions, Config},
@@ -118,7 +119,8 @@ pub(crate) struct Server {
     checking: Option<CheckProgress>,
     /// The threads checking closed files: not all cores, so that the editor
     /// keeps responding during a full check.
-    check_pool: Arc<rayon::ThreadPool>,
+    /// `None` when it cannot start: the check then runs on the common threads.
+    check_pool: Option<Arc<rayon::ThreadPool>>,
     /// Set while a message of the editor is handled: the background check
     /// waits, leaving the cores to it.
     check_paused: Arc<std::sync::atomic::AtomicBool>,
@@ -158,9 +160,8 @@ impl CheckProgress {
     /// The estimated time left, from the speed so far.
     fn remaining(&self) -> Option<std::time::Duration> {
         (self.done > 0).then(|| {
-            self.started
-                .elapsed()
-                .mul_f64((self.total - self.done.min(self.total)) as f64 / self.done as f64)
+            let left = u64_to_f64(to_u64(self.total.saturating_sub(self.done)));
+            self.started.elapsed().mul_f64(left / u64_to_f64(to_u64(self.done)))
         })
     }
 }
@@ -209,7 +210,7 @@ impl Server {
             check_rx,
             published: Default::default(),
             checking: None,
-            check_pool: Arc::new(check_pool()),
+            check_pool: check_pool(),
             check_paused: Arc::default(),
             pending: Default::default(),
             pending_order: Default::default(),
@@ -309,7 +310,7 @@ impl Server {
     }
 
     pub(crate) fn request_client<R: request::Request>(&mut self, params: R::Params) {
-        self.next_request_id += 1;
+        self.next_request_id = self.next_request_id.saturating_add(1);
         let id = RequestId::from(format!("papyrus-{}", self.next_request_id));
         self.send(Request::new(id, R::METHOD.to_owned(), params));
     }
@@ -328,7 +329,11 @@ impl Server {
         log::debug!("{method} took {:?}", start.elapsed());
         let response = match result {
             Ok(value) => Response::new_ok(id, value),
-            Err((code, message)) => Response::new_err(id, code as i32, message),
+            Err((code, message)) => {
+                #[expect(clippy::as_conversions, reason = "the only way to the value of the enum")]
+                let code = code as i32;
+                Response::new_err(id, code, message)
+            }
         };
         self.send(response);
     }
@@ -654,7 +659,7 @@ impl Server {
         let in_tests =
             || self.members.iter().flat_map(|m| &m.test_sources).any(|d| path.starts_with(d));
         match self.import_dirs().iter().position(|d| path.starts_with(d)) {
-            Some(i) if !in_root => Origin::Import(i as u16),
+            Some(i) if !in_root => Origin::Import(to_u16(i)),
             None if !self.members.is_empty() && !in_tests() => Origin::Outside,
             _ => Origin::Workspace,
         }
@@ -751,7 +756,7 @@ impl Server {
     // === Indexing ===
 
     pub(crate) fn start_indexing(&mut self) {
-        self.generation += 1;
+        self.generation = self.generation.saturating_add(1);
         self.indexing = true;
         let generation = self.generation;
         let dirs = self.index_dirs();
@@ -839,7 +844,9 @@ impl Server {
                         WorkDoneProgressReport {
                             cancellable: None,
                             message: Some(format!("{done}/{total}")),
-                            percentage: Some((done * 100 / total.max(1)) as u32),
+                            percentage: Some(to_u32(
+                                done.saturating_mul(100).checked_div(total).unwrap_or(0),
+                            )),
                         },
                     )),
                 });
@@ -977,7 +984,7 @@ impl Server {
     fn spawn_check(&mut self, files: Vec<FileId>, names: Option<Vec<String>>) -> u64 {
         use std::sync::atomic::Ordering;
 
-        self.next_check_job += 1;
+        self.next_check_job = self.next_check_job.saturating_add(1);
         let job = self.next_check_job;
         let full = names.is_none();
         if full {
@@ -1004,7 +1011,7 @@ impl Server {
                 let start = Instant::now();
                 // A newer full check replaces this one.
                 let cancelled = || full && running.load(Ordering::SeqCst) > job;
-                pool.install(|| {
+                let check = || {
                     files.par_iter().for_each(|&file| {
                         // Requests of the editor come first.
                         while paused.load(Ordering::SeqCst) && !cancelled() {
@@ -1028,8 +1035,12 @@ impl Server {
                             None
                         };
                         let _ = tx.send(CheckEvent::File { job, file, path, diagnostics });
-                    })
-                });
+                    });
+                };
+                match &pool {
+                    Some(pool) => pool.install(check),
+                    None => check(),
+                }
                 if !cancelled() {
                     log::info!("checked {} scripts in {:?}", files.len(), start.elapsed());
                     let _ = tx.send(CheckEvent::Done { job });
@@ -1052,7 +1063,7 @@ impl Server {
             CheckEvent::File { job, file, path, diagnostics } => (job, file, path, diagnostics),
         };
         if let Some(p) = self.checking.as_mut().filter(|p| p.job == job) {
-            p.done += 1;
+            p.done = p.done.saturating_add(1);
             p.current =
                 path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         }
@@ -1104,7 +1115,7 @@ impl Server {
             done: p.done,
             total: p.total,
             current: p.current.clone(),
-            remaining_ms: p.remaining().map(|d| d.as_millis() as u64),
+            remaining_ms: p.remaining().map(|d| to_u64(d.as_millis())),
         })
     }
     /// Resolves a document URI to a known file.
@@ -1117,13 +1128,15 @@ impl Server {
 
 /// The threads of the background check: half of the cores, the others are
 /// left to the editor and to the requests.
-fn check_pool() -> rayon::ThreadPool {
+fn check_pool() -> Option<Arc<rayon::ThreadPool>> {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     rayon::ThreadPoolBuilder::new()
         .num_threads((cores / 2).max(1))
         .thread_name(|i| format!("papyrus-check-{i}"))
         .build()
-        .expect("cannot create the check threads")
+        .map_err(|e| log::error!("cannot create the check threads: {e}"))
+        .ok()
+        .map(Arc::new)
 }
 
 /// Runs `f`, the work on the script `path`; `None` if it panics.
@@ -1239,7 +1252,7 @@ fn index_workspace(
     let total = found.iter().map(Vec::len).sum();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let on_file = || {
-        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
         if n.is_multiple_of(500) {
             let _ = tx.send(IndexEvent::Progress { generation, done: n, total });
         }

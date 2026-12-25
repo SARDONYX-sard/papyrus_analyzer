@@ -30,8 +30,10 @@ mod tests;
 
 use std::fmt;
 
+use stdx::num::to_u32;
+
 /// The kind of a lexical token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum TokenKind {
     // === Trivia ===
@@ -206,7 +208,7 @@ impl TokenKind {
 
     /// Returns `true` for reserved words.
     pub fn is_keyword(self) -> bool {
-        (self as u8) >= (TokenKind::AsKw as u8) && (self as u8) <= (TokenKind::WhileKw as u8)
+        (TokenKind::AsKw..=TokenKind::WhileKw).contains(&self)
     }
 }
 
@@ -268,7 +270,7 @@ pub struct Token<'a> {
 impl Token<'_> {
     /// Byte length of the token.
     pub fn len(&self) -> u32 {
-        self.text.len() as u32
+        to_u32(self.text.len())
     }
 }
 
@@ -293,12 +295,17 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self, n: usize) -> u8 {
-        self.bytes().get(self.pos + n).copied().unwrap_or(0)
+        self.bytes().get(self.pos.saturating_add(n)).copied().unwrap_or(0)
+    }
+
+    /// The text from the current position on.
+    fn rest(&self) -> &'a str {
+        self.src.get(self.pos..).unwrap_or_default()
     }
 
     fn eat_while(&mut self, mut pred: impl FnMut(u8) -> bool) {
-        while self.pos < self.src.len() && pred(self.bytes()[self.pos]) {
-            self.pos += 1;
+        while self.bytes().get(self.pos).is_some_and(|&b| pred(b)) {
+            self.pos = self.pos.saturating_add(1);
         }
     }
 
@@ -308,12 +315,12 @@ impl<'a> Lexer<'a> {
 
         let b = self.peek(0);
         let next = self.peek(1);
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
 
         let kind = match b {
             b'\n' => T::Newline,
             b'\r' if next == b'\n' => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 T::Newline
             }
             b' ' | b'\t' | b'\r' | 0x0B | 0x0C => return (self.whitespace(), None),
@@ -346,20 +353,20 @@ impl<'a> Lexer<'a> {
             b'/' => self.with_eq(T::Slash, T::SlashEq),
             b'%' => self.with_eq(T::Percent, T::PercentEq),
             b'&' if next == b'&' => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 T::AmpAmp
             }
             b'|' if next == b'|' => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 T::PipePipe
             }
 
             _ => {
                 // Consume the whole UTF-8 character so that offsets stay on char
                 // boundaries.
-                self.pos -= 1;
-                let c = self.src[self.pos..].chars().next().unwrap_or('\0');
-                self.pos += c.len_utf8();
+                self.pos = self.pos.saturating_sub(1);
+                let c = self.rest().chars().next().unwrap_or('\0');
+                self.pos = self.pos.saturating_add(c.len_utf8());
                 if c != '\u{FEFF}' && c.is_whitespace() {
                     return (self.whitespace(), None);
                 }
@@ -374,7 +381,7 @@ impl<'a> Lexer<'a> {
 
     fn with_eq(&mut self, single: TokenKind, with_eq: TokenKind) -> TokenKind {
         if self.peek(0) == b'=' {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             with_eq
         } else {
             single
@@ -384,12 +391,12 @@ impl<'a> Lexer<'a> {
     fn whitespace(&mut self) -> TokenKind {
         loop {
             match self.peek(0) {
-                b' ' | b'\t' | 0x0B | 0x0C => self.pos += 1,
-                b'\r' if self.peek(1) != b'\n' => self.pos += 1,
+                b' ' | b'\t' | 0x0B | 0x0C => self.pos = self.pos.saturating_add(1),
+                b'\r' if self.peek(1) != b'\n' => self.pos = self.pos.saturating_add(1),
                 b if b >= 0x80 => {
-                    let c = self.src[self.pos..].chars().next().unwrap_or('\0');
+                    let c = self.rest().chars().next().unwrap_or('\0');
                     if c.is_whitespace() && c != '\u{FEFF}' {
-                        self.pos += c.len_utf8();
+                        self.pos = self.pos.saturating_add(c.len_utf8());
                     } else {
                         break;
                     }
@@ -402,10 +409,10 @@ impl<'a> Lexer<'a> {
 
     fn block_comment(&mut self) -> (TokenKind, Option<LexError>) {
         // `;` already eaten, eat `/`.
-        self.pos += 1;
-        match find_block_comment_end(&self.bytes()[self.pos..]) {
+        self.pos = self.pos.saturating_add(1);
+        match find_block_comment_end(self.rest().as_bytes()) {
             Some(end) => {
-                self.pos += end + 2;
+                self.pos = self.pos.saturating_add(end.saturating_add(2));
                 (TokenKind::BlockComment, None)
             }
             None => {
@@ -416,9 +423,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn doc_comment(&mut self) -> (TokenKind, Option<LexError>) {
-        match memchr::memchr(b'}', &self.bytes()[self.pos..]) {
+        match memchr::memchr(b'}', self.rest().as_bytes()) {
             Some(end) => {
-                self.pos += end + 1;
+                self.pos = self.pos.saturating_add(end.saturating_add(1));
                 (TokenKind::DocComment, None)
             }
             None => {
@@ -432,8 +439,8 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.eat_while(|b| b == b' ' || b == b'\t');
         match (self.peek(0), self.peek(1)) {
-            (b'\n', _) => self.pos += 1,
-            (b'\r', b'\n') => self.pos += 2,
+            (b'\n', _) => self.pos = self.pos.saturating_add(1),
+            (b'\r', b'\n') => self.pos = self.pos.saturating_add(2),
             // A continuation on the very last line joins nothing, but is harmless.
             _ if self.pos == self.src.len() => {}
             _ => {
@@ -448,22 +455,24 @@ impl<'a> Lexer<'a> {
         loop {
             match self.peek(0) {
                 b'"' => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     return (TokenKind::String, None);
                 }
-                b'\\' if matches!(self.peek(1), b'"' | b'\\') => self.pos += 2,
+                b'\\' if matches!(self.peek(1), b'"' | b'\\') => {
+                    self.pos = self.pos.saturating_add(2)
+                }
                 b'\n' | b'\r' => return (TokenKind::String, Some(LexError::UnterminatedString)),
                 _ if self.pos >= self.src.len() => {
                     return (TokenKind::String, Some(LexError::UnterminatedString));
                 }
-                _ => self.pos += 1,
+                _ => self.pos = self.pos.saturating_add(1),
             }
         }
     }
 
     fn number(&mut self, first: u8) -> (TokenKind, Option<LexError>) {
         if first == b'0' && matches!(self.peek(0), b'x' | b'X') {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             let start = self.pos;
             self.eat_while(|b| b.is_ascii_hexdigit());
             let error = (self.pos == start).then_some(LexError::EmptyHexLiteral);
@@ -475,13 +484,13 @@ impl<'a> Lexer<'a> {
             return (TokenKind::Int, None);
         }
 
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         self.eat_while(|b| b.is_ascii_digit());
         let mut error = None;
         if matches!(self.peek(0), b'e' | b'E') {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             if matches!(self.peek(0), b'+' | b'-') {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
             }
             let start = self.pos;
             self.eat_while(|b| b.is_ascii_digit());
@@ -493,7 +502,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn ident_or_keyword(&mut self) -> TokenKind {
-        let start = self.pos - 1;
+        let start = self.pos.saturating_sub(1);
         self.eat_while(|b| b.is_ascii_alphanumeric() || b == b'_');
         keyword(&self.src[start..self.pos]).unwrap_or(TokenKind::Ident)
     }
@@ -513,7 +522,7 @@ impl<'a> Iterator for Lexer<'a> {
         }
         let start = self.pos;
         let (kind, error) = self.lex();
-        Some(Token { kind, text: &self.src[start..self.pos], offset: start as u32, error })
+        Some(Token { kind, text: &self.src[start..self.pos], offset: to_u32(start), error })
     }
 }
 
@@ -531,7 +540,7 @@ pub fn keyword(ident: &str) -> Option<TokenKind> {
         return None;
     }
     let mut buf = [0u8; MAX_KEYWORD_LEN];
-    let buf = &mut buf[..ident.len()];
+    let buf = buf.get_mut(..ident.len())?;
     buf.copy_from_slice(ident.as_bytes());
     buf.make_ascii_lowercase();
 

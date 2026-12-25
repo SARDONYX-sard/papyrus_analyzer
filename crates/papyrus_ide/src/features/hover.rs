@@ -1,6 +1,8 @@
 //! Hover information: the declaration and the documentation of a name.
 
 use papyrus_parser::{SyntaxKind, TextRange, TextSize, attrs};
+use stdx::num::{to_u32, to_usize};
+use stdx::text::line_start;
 
 use super::{
     def_at, def_info,
@@ -100,8 +102,9 @@ fn fragment_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
         return None;
     }
     let marker = attrs::fragment_marker(tok.text())?;
-    let from = marker.as_ptr() as usize - tok.text().as_ptr() as usize;
-    let range = TextRange::at(start + TextSize::new(from as u32), TextSize::of(marker));
+    let from = stdx::text::offset_in(tok.text(), marker);
+    let range =
+        TextRange::at(start.checked_add(TextSize::new(to_u32(from)))?, TextSize::of(marker));
     if !range.contains_inclusive(offset) {
         return None;
     }
@@ -189,7 +192,7 @@ fn operator_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
         .find(|n| matches!(n.kind(), SyntaxKind::FUNCTION | SyntaxKind::EVENT));
     if let Some(body) = func.and_then(|f| Body::lower(sema, f)) {
         let types = typeck::check_body(sema, &body);
-        let ty = |e: crate::hir::ExprId| match types.types.get(e.0 as usize) {
+        let ty = |e: crate::hir::ExprId| match types.types.get(to_usize(e.0)) {
             Some(Ty::Unknown) | None => None,
             Some(t) => Some(t.display()),
         };
@@ -200,7 +203,7 @@ fn operator_hover(sema: &Sema<'_>, offset: TextSize) -> Option<HoverResult> {
             .enumerate()
             .filter(|(_, (_, r))| r.contains_range(at))
             .min_by_key(|(_, (_, r))| r.len())
-            .map(|(i, (e, _))| (crate::hir::ExprId(i as u32), e.clone()));
+            .map(|(i, (e, _))| (crate::hir::ExprId(to_u32(i)), e.clone()));
         let line = match found {
             Some((id, Expr::Binary { lhs, rhs, .. })) => ty(lhs)
                 .zip(ty(rhs))
@@ -293,7 +296,7 @@ fn nullness_line(sema: &Sema<'_>, range: TextRange) -> Option<String> {
     let flow = crate::none_flow::analyze(sema, &body, &types);
     let name = body.local(local).name;
     let text = |r: TextRange| &sema.text[usize::from(r.start())..usize::from(r.end())];
-    let (at, why) = match flow.uses.get(&crate::hir::ExprId(i as u32))? {
+    let (at, why) = match flow.uses.get(&crate::hir::ExprId(to_u32(i)))? {
         Nullness::NotNone => return Some(format!("`{name}` is not None here.")),
         Nullness::IsSelf => return Some(format!("`{name}` holds `Self` here: it is not None.")),
         Nullness::MaybeNone(NoneSource::Cast(at)) => {
@@ -322,7 +325,7 @@ fn location_link(sema: &Sema<'_>, range: TextRange) -> String {
             c => uri.push(c),
         }
     }
-    format!("{uri}#L{},{}", pos.line + 1, pos.col + 1)
+    format!("{uri}#L{},{}", pos.line.saturating_add(1), pos.col.saturating_add(1))
 }
 
 /// Describes the flag definition at `offset` in the flags file, or the
@@ -332,17 +335,18 @@ pub fn flag_file_hover(flags: &FlagTable, offset: TextSize) -> Option<HoverResul
         let text: &str = &flags.text;
         let at = usize::from(offset).min(text.len());
         let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let start = text[..at].rfind(|c: char| !is_word(c)).map_or(0, |i| i + 1);
-        let end = text[at..].find(|c: char| !is_word(c)).map_or(text.len(), |i| at + i);
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let start = text[..at].rfind(|c: char| !is_word(c)).map_or(0, |i| i.saturating_add(1));
+        let end =
+            text[at..].find(|c: char| !is_word(c)).map_or(text.len(), |i| at.saturating_add(i));
+        let line_start = line_start(text, start);
         if start >= end || text[line_start..start].contains("//") {
             return None;
         }
         let doc = flag_file_keyword_doc(&text[start..end])?;
-        let range = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
+        let range = TextRange::new(TextSize::new(to_u32(start)), TextSize::new(to_u32(end)));
         return Some(HoverResult { range, markdown: doc.markdown() });
     };
-    let def = &flags.defs[i];
+    let def = flags.defs.get(i)?;
     let mut markdown = format!("```papyrus\n{}\n```", def.signature());
     if !def.docs.is_empty() {
         markdown.push_str("\n\n---\n\n");

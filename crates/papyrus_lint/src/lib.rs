@@ -28,6 +28,7 @@ use papyrus_ide::{
     hir::Body,
     sema::{FileSource, Sema},
 };
+use stdx::num::to_usize;
 
 /// What happens to the problems a lint finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -245,7 +246,7 @@ pub fn lint_source(
             lints::name_case::run(&sema, config, &mut out);
         }
         (lint.run)(&sema, &mut out);
-        for d in &mut out[start..] {
+        for d in out.iter_mut().skip(start) {
             d.severity = severity;
         }
     }
@@ -308,7 +309,7 @@ pub fn fix_all(
     config: &LintConfig,
     manual_fixes: bool,
 ) -> (String, usize) {
-    let mut applied = 0;
+    let mut applied = 0_usize;
     for _ in 0..8 {
         let Some(text) = ws.text(file) else { break };
         let mut edits: Vec<papyrus_ide::assists::TextEdit> = Vec::new();
@@ -331,7 +332,7 @@ pub fn fix_all(
             });
             if !overlaps {
                 edits.extend(fix.edits);
-                applied += 1;
+                applied = applied.saturating_add(1);
             }
         }
         if edits.is_empty() {
@@ -360,6 +361,13 @@ pub(crate) fn bodies<'a>(sema: &'a Sema<'_>) -> impl Iterator<Item = Body> + use
         .filter_map(|n| Body::lower(sema, n))
 }
 
+/// Sets the flag of the item `i`.
+pub(crate) fn set(flags: &mut [bool], i: u32) {
+    if let Some(flag) = flags.get_mut(to_usize(i)) {
+        *flag = true;
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -377,7 +385,8 @@ pub(crate) mod test_utils {
             .into_iter()
             .filter(|d| d.code == code)
             .map(|d| {
-                let line = src[..usize::from(d.range.start())].matches('\n').count() + 1;
+                let line =
+                    src[..usize::from(d.range.start())].matches('\n').count().saturating_add(1);
                 format!("{line}: {}", d.message)
             })
             .collect()

@@ -1,6 +1,8 @@
 //! Values of the virtual machine.
 
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::{cell::RefCell, cmp::Ordering, fmt, rc::Rc};
+
+use stdx::num::{f32_to_i32, i32_to_f32};
 
 /// An object: an instance of a script, by index into [`crate::Vm`]'s objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,9 +48,9 @@ impl Value {
     pub fn as_int(&self) -> i32 {
         match self {
             Value::Int(i) => *i,
-            Value::Float(f) => *f as i32,
-            Value::Bool(b) => *b as i32,
-            Value::Str(s) => parse_number(s) as i32,
+            Value::Float(f) => f32_to_i32(*f),
+            Value::Bool(b) => i32::from(*b),
+            Value::Str(s) => f32_to_i32(parse_number(s)),
             _ => 0,
         }
     }
@@ -56,9 +58,15 @@ impl Value {
     /// The value as a `Float`, like a cast.
     pub fn as_float(&self) -> f32 {
         match self {
-            Value::Int(i) => *i as f32,
+            Value::Int(i) => i32_to_f32(*i),
             Value::Float(f) => *f,
-            Value::Bool(b) => *b as i32 as f32,
+            Value::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             Value::Str(s) => parse_number(s),
             _ => 0.0,
         }
@@ -90,18 +98,20 @@ impl Value {
             (Value::Object(a), Value::Object(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
             (Value::Bool(a), Value::Bool(b)) => a == b,
-            (a, b) if a.is_float() || b.is_float() => a.as_float() == b.as_float(),
+            (a, b) if a.is_float() || b.is_float() => {
+                a.as_float().partial_cmp(&b.as_float()) == Some(Ordering::Equal)
+            }
             (Value::Int(_), _) | (_, Value::Int(_)) => self.as_int() == other.as_int(),
             _ => false,
         }
     }
 
     /// Ordering like `<`: numbers by value, strings ignoring case.
-    pub fn compare(&self, other: &Value) -> std::cmp::Ordering {
+    pub fn compare(&self, other: &Value) -> Ordering {
         match (self, other) {
             (Value::Str(a), Value::Str(b)) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
             (a, b) if a.is_float() || b.is_float() => {
-                a.as_float().partial_cmp(&b.as_float()).unwrap_or(std::cmp::Ordering::Equal)
+                a.as_float().partial_cmp(&b.as_float()).unwrap_or(Ordering::Equal)
             }
             _ => self.as_int().cmp(&other.as_int()),
         }

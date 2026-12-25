@@ -168,7 +168,7 @@ fn build_tree(tokens: &[(SyntaxKind, u32)], events: Vec<Event>) -> SyntaxTree {
     // Each token is one element, and so is each node: an `Open` and a `Close`.
     let advances = tokens.iter().filter(|(kind, _)| !kind.is_trivia()).count();
     let nodes = events.len().saturating_sub(advances) / 2;
-    let mut builder = TreeBuilder::with_capacity(tokens.len() + nodes);
+    let mut builder = TreeBuilder::with_capacity(tokens.len().saturating_add(nodes));
     let mut next = 0usize;
     let mut depth = 0usize;
 
@@ -178,7 +178,7 @@ fn build_tree(tokens: &[(SyntaxKind, u32)], events: Vec<Event>) -> SyntaxTree {
                 break;
             }
             builder.token(kind, len);
-            *next += 1;
+            *next = next.saturating_add(1);
         }
     };
 
@@ -189,24 +189,25 @@ fn build_tree(tokens: &[(SyntaxKind, u32)], events: Vec<Event>) -> SyntaxTree {
                     flush_trivia(&mut builder, &mut next);
                 }
                 builder.start_node(kind);
-                depth += 1;
+                depth = depth.saturating_add(1);
             }
             Event::Close => {
                 if depth == 1 {
                     // Closing the root: everything left is trailing trivia.
                     while let Some(&(kind, len)) = tokens.get(next) {
                         builder.token(kind, len);
-                        next += 1;
+                        next = next.saturating_add(1);
                     }
                 }
                 builder.finish_node();
-                depth -= 1;
+                depth = depth.saturating_sub(1);
             }
             Event::Advance => {
                 flush_trivia(&mut builder, &mut next);
-                let (kind, len) = tokens[next];
-                builder.token(kind, len);
-                next += 1;
+                if let Some(&(kind, len)) = tokens.get(next) {
+                    builder.token(kind, len);
+                }
+                next = next.saturating_add(1);
             }
         }
     }

@@ -78,7 +78,11 @@ fn type_len_at(p: &Parser<'_>, n: usize) -> Option<usize> {
     if kind != IDENT && !kind.is_primitive_type() {
         return None;
     }
-    if p.nth_at(n + 1, L_BRACK) && p.nth_at(n + 2, R_BRACK) { Some(3) } else { Some(1) }
+    if p.nth_at(n.saturating_add(1), L_BRACK) && p.nth_at(n.saturating_add(2), R_BRACK) {
+        Some(3)
+    } else {
+        Some(1)
+    }
 }
 
 /// `BaseType ('[' ']')?`

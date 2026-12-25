@@ -218,7 +218,7 @@ impl Expr<'_> {
                 let _ = write!(out, " {} ", op.as_str());
                 // Left associative: parenthesize a right operand of the same
                 // precedence.
-                self.child(out, r, p + 1);
+                self.child(out, r, p.saturating_add(1));
             }
         }
     }
@@ -368,12 +368,12 @@ fn write_stmt(out: &mut String, stmt: &Stmt<'_>, depth: usize) {
                 out.push_str(if i == 0 { "If " } else { "ElseIf " });
                 cond.write(out);
                 out.push('\n');
-                write_block(out, body, depth + 1);
+                write_block(out, body, depth.saturating_add(1));
             }
             if let Some(body) = else_branch {
                 indent(out, depth);
                 out.push_str("Else\n");
-                write_block(out, body, depth + 1);
+                write_block(out, body, depth.saturating_add(1));
             }
             indent(out, depth);
             out.push_str("EndIf");
@@ -382,7 +382,7 @@ fn write_stmt(out: &mut String, stmt: &Stmt<'_>, depth: usize) {
             out.push_str("While ");
             cond.write(out);
             out.push('\n');
-            write_block(out, body, depth + 1);
+            write_block(out, body, depth.saturating_add(1));
             indent(out, depth);
             out.push_str("EndWhile");
         }

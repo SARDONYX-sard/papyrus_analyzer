@@ -125,9 +125,10 @@ fn get_registry_path(
 ) -> Result<PathBuf, io::Error> {
     use bindings::*;
 
-    const MAX_PATH: usize = 4096;
-    let mut buffer = vec![0_u16; MAX_PATH];
-    let mut data_size = (MAX_PATH * 2) as u32;
+    let mut buffer = [0_u16; 4096];
+    /// The size of `buffer`, in bytes.
+    const SIZE: u32 = 8192;
+    let mut data_size = SIZE;
 
     let status = unsafe {
         RegGetValueW(
@@ -146,7 +147,8 @@ fn get_registry_path(
     }
 
     // Convert UTF-16 buffer to PathBuf
-    let wide_slice = &buffer[..(data_size as usize / 2)];
+    let len = usize::try_from(data_size / 2).unwrap_or(usize::MAX);
+    let wide_slice = buffer.get(..len).unwrap_or(&buffer);
     let os_string = OsString::from_wide(wide_slice).to_string_lossy().to_string();
     Ok(PathBuf::from(os_string.trim_end_matches('\0')))
 }

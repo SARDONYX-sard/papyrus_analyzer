@@ -885,7 +885,7 @@ fn find_manifest_below(dir: &Path, depth: usize) -> Option<PathBuf> {
         .iter()
         .map(|d| d.join(MANIFEST_NAME))
         .find(|p| p.is_file())
-        .or_else(|| subdirs.iter().find_map(|d| find_manifest_below(d, depth - 1)))
+        .or_else(|| subdirs.iter().find_map(|d| find_manifest_below(d, depth.saturating_sub(1))))
 }
 
 /// The file name of the machine local, uncommitted companion of a manifest.
@@ -1308,33 +1308,33 @@ pub fn manifest_variables(
 /// range.
 pub fn variable_at(text: &str, offset: usize) -> Option<(String, Range<usize>)> {
     let offset = offset.min(text.len());
-    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
-    let line = &text[line_start..line_end];
+    let line_start = stdx::text::line_start(text, offset);
+    let line = text.get(line_start..stdx::text::line_end(text, offset))?;
 
     // `${NAME}` around the offset.
     let mut search = 0;
     while let Some(open) = line[search..].find("${") {
-        let open = search + open;
+        let open = search.saturating_add(open);
         let Some(close) = line[open..].find('}') else { break };
-        let close = open + close;
-        let (start, end) = (line_start + open, line_start + close + 1);
+        let close = open.saturating_add(close);
+        let (start, end) =
+            (line_start.saturating_add(open), line_start.saturating_add(close).saturating_add(1));
         if (start..end).contains(&offset) {
-            return Some((line[open + 2..close].trim().to_owned(), start..end));
+            let name = line.get(open.saturating_add(2)..close)?;
+            return Some((name.trim().to_owned(), start..end));
         }
-        search = close + 1;
+        search = close.saturating_add(1);
     }
 
     // `NAME = ...` inside `[var]`.
-    let key_end = line.find('=')?;
-    let key = line[..key_end].trim();
-    let key_start = line_start + line.find(key)?;
-    if key.is_empty() || !(key_start..=key_start + key.len()).contains(&offset) {
+    let key = line.split_once('=')?.0.trim();
+    let key_start = line_start.saturating_add(line.find(key)?);
+    let key_end = key_start.saturating_add(key.len());
+    if key.is_empty() || !(key_start..=key_end).contains(&offset) {
         return None;
     }
     let section = text[..line_start].lines().rev().map(str::trim).find(|l| l.starts_with('['))?;
-    (section == "[var]")
-        .then(|| (key.trim_matches('"').to_owned(), key_start..key_start + key.len()))
+    (section == "[var]").then(|| (key.trim_matches('"').to_owned(), key_start..key_end))
 }
 
 /// Joins a relative path to `root` and normalizes separators.

@@ -82,7 +82,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             failed |= !errors.is_empty();
             println!(
                 "decompiled {done} of {} files of {} into {}",
-                done + errors.len(),
+                done.saturating_add(errors.len()),
                 path.display(),
                 out.display()
             );
@@ -133,13 +133,13 @@ pub(crate) fn decompile_file(file: &Path, assembly: bool) -> Result<(String, Str
 pub(crate) fn decompile_dir(dir: &Path, out: &Path) -> (usize, Vec<String>) {
     let mut files = Vec::new();
     list_pex(dir, &mut files);
-    let mut done = 0;
+    let mut done = 0_usize;
     let mut errors = Vec::new();
     for file in &files {
         let relative = file.strip_prefix(dir).unwrap_or(file);
         let target = out.join(relative).with_extension("psc");
         match decompile_file(file, false).and_then(|(_, text)| write(&target, &text)) {
-            Ok(()) => done += 1,
+            Ok(()) => done = done.saturating_add(1),
             Err(e) => errors.push(e),
         }
     }

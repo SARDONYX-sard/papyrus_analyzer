@@ -181,7 +181,8 @@ mod tests {
             .into_iter()
             .filter(|d| d.code == "name-case")
             .map(|d| {
-                let line = src[..usize::from(d.range.start())].matches('\n').count() + 1;
+                let line =
+                    src[..usize::from(d.range.start())].matches('\n').count().saturating_add(1);
                 format!("{line}: {}", d.message)
             })
             .collect()

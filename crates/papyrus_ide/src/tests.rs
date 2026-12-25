@@ -4,6 +4,7 @@ use std::{
 };
 
 use papyrus_intern::Name;
+use stdx::num::to_u32;
 
 use crate::{features::completion::Completions, *};
 
@@ -20,7 +21,7 @@ fn workspace(files: &[(&str, &str)]) -> (Workspace, FileId, TextSize) {
         };
         let id = ws.set_open(path, Arc::from(text), 0);
         if let Some(offset) = offset {
-            cursor = Some((id, TextSize::new(offset as u32)));
+            cursor = Some((id, TextSize::new(to_u32(offset))));
         }
     }
     let (file, offset) = cursor.expect("no $0 cursor");
@@ -205,7 +206,7 @@ fn hover_tells_overrides_states_and_properties() {
     ]);
     let text = ws.text(file).unwrap();
     let head = |needle: &str| {
-        let at = TextSize::new(text.find(needle).unwrap() as u32);
+        let at = TextSize::new(to_u32(text.find(needle).unwrap()));
         let md = hover(&ws, file, at).unwrap().markdown;
         md.split("\n\n---").next().unwrap().to_owned()
     };
@@ -267,7 +268,7 @@ fn goto_inherited_and_imported() {
     assert_eq!(ws.file(script_of(targets[0].file)).path, Path::new("/ws/Form.psc"));
 
     let text = ws.text(file).unwrap();
-    let trace = TextSize::new(text.find("Trace").unwrap() as u32 + 1);
+    let trace = TextSize::new(to_u32(text.find("Trace").unwrap()) + 1);
     let targets = goto_definition(&ws, file, trace);
     assert_eq!(ws.file(script_of(targets[0].file)).path, Path::new("/ws/Debug.psc"));
 }
@@ -340,7 +341,7 @@ fn complete_static_and_arrays() {
     assert_eq!(c.items[0].replace_range, TextRange::new(46.into(), 47.into()));
 
     let text = ws.text(file).unwrap();
-    let after_dot = TextSize::new(text.find("arr.").unwrap() as u32 + 4);
+    let after_dot = TextSize::new(to_u32(text.find("arr.").unwrap()) + 4);
     let c = crate::features::completion::completions(&ws, file, after_dot);
     assert_eq!(labels(&c), ["Length", "Find", "RFind"]);
 }
@@ -390,7 +391,7 @@ fn fragment_markers_have_hovers_and_grammar_colors() {
     let file = ws.set_open(PathBuf::from("/ws/T.psc"), Arc::from(src), 0);
     let hover_at = |needle: &str, delta: usize| {
         let offset = src.find(needle).unwrap() + delta;
-        hover(&ws, file, TextSize::new(offset as u32))
+        hover(&ws, file, TextSize::new(to_u32(offset)))
             .map(|h| (src[h.range].to_owned(), h.markdown))
     };
     let (word, md) = hover_at("BEGIN FRAGMENT CODE", 3).unwrap();
@@ -499,7 +500,7 @@ fn states_in_strings_are_references() {
     let in_base = found.iter().filter(|(f, _)| *f == NavFile::Script(base_id)).count();
     assert_eq!(in_base, 2, "{found:?}");
     // From the declaration too.
-    let decl = TextSize::new(base.find("Busy").unwrap() as u32);
+    let decl = TextSize::new(to_u32(base.find("Busy").unwrap()));
     let from_decl = references(&ws, base_id, decl, true);
     assert_eq!(from_decl.len(), 4, "{from_decl:?}");
 
@@ -571,7 +572,7 @@ fn states_of_other_objects_stop_at_their_type() {
 
     // From `akRef`: nothing to go to, nor to propose but the states of its type.
     let at =
-        |needle: &str, delta: usize| TextSize::new((theirs.find(needle).unwrap() + delta) as u32);
+        |needle: &str, delta: usize| TextSize::new(to_u32(theirs.find(needle).unwrap() + delta));
     let on_ref = at("akRef.GoToState(\"Waiting", 18);
     assert!(goto_definition(&ws, theirs_id, on_ref).is_empty());
     assert!(completions(&ws, theirs_id, on_ref).items.is_empty());
@@ -613,7 +614,7 @@ fn assists_leave_fragments_alone() {
     let file = ws.set_open(PathBuf::from("/ws/T.psc"), Arc::from(src.as_str()), 0);
     let at = |from: usize| {
         let start = src[from..].find("&&").unwrap() + from;
-        TextRange::empty(TextSize::new(start as u32))
+        TextRange::empty(TextSize::new(to_u32(start)))
     };
     let demorgan =
         |range| assists::assists(&ws, file, range).iter().any(|a| a.id == "apply_demorgan");
@@ -953,13 +954,13 @@ fn rename_only_workspace_scripts() {
     let base = "ScriptName Base\nFunction Run()\nEndFunction\n";
     ws.set_disk_index(PathBuf::from("/game/Base.psc"), index_text(base), Origin::Import(0));
     let src = "ScriptName User extends Base\nFunction Run()\n  Lib.H$0it()\nEndFunction\n";
-    let offset = TextSize::new(src.find("$0").unwrap() as u32);
+    let offset = TextSize::new(to_u32(src.find("$0").unwrap()));
     let file =
         ws.set_open(PathBuf::from("/ws/User.psc"), Arc::from(src.replace("$0", "").as_str()), 0);
     let err = crate::rename(&ws, file, offset, "Strike").unwrap_err();
     assert!(err.contains("imported script"), "{err}");
     // An override of a function of an imported script.
-    let run = TextSize::new(src.find("Run").unwrap() as u32);
+    let run = TextSize::new(to_u32(src.find("Run").unwrap()));
     let err = crate::rename(&ws, file, run, "Go").unwrap_err();
     assert!(err.contains("imported script"), "{err}");
 }
@@ -1153,7 +1154,7 @@ fn scripts_of_no_project_see_everything_and_projects_do_not_see_them() {
     assert!(ws.script_near(name("Own"), outside).is_some());
     let lib_of_outside = ws.script_near(name("Lib"), outside).unwrap();
     assert_eq!(ws.file(lib_of_outside).path, PathBuf::from("/ws/corpus/mod/Lib.psc"));
-    let at = |text: &str, needle: &str| TextSize::new(text.find(needle).unwrap() as u32);
+    let at = |text: &str, needle: &str| TextSize::new(to_u32(text.find(needle).unwrap()));
     assert_eq!(goto_definition(&ws, outside, at(outside_text, "Sibling")).len(), 1);
     // Every script of a name: of the projects from a project.
     let own_lib = at(own_text, "Lib l");
@@ -1246,7 +1247,7 @@ fn each_project_has_its_flags_file() {
     // Each script resolves the flags of its project, and goes to its file.
     let at = |ws: &Workspace, file, flag: &str| {
         let text = ws.text(file).unwrap();
-        TextSize::new(text.find(flag).unwrap() as u32)
+        TextSize::new(to_u32(text.find(flag).unwrap()))
     };
     let target = |ws: &Workspace, file, flag: &str| {
         let found = goto_definition(ws, file, at(ws, file, flag));
@@ -1470,7 +1471,7 @@ fn keyword_hover_has_examples() {
     );
 
     let (ws, _, _) = with_flags(&[("Test.psc", "ScriptName Test$0\n")]);
-    let at = |needle: &str| TextSize::new(FLAGS.find(needle).unwrap() as u32 + 1);
+    let at = |needle: &str| TextSize::new(to_u32(FLAGS.find(needle).unwrap()) + 1);
     assert!(flag_file_hover(ws.flags(), at("Flag Hidden")).unwrap().markdown.contains("bit index"));
     assert!(
         flag_file_hover(ws.flags(), at("Property }"))
@@ -1490,7 +1491,7 @@ fn keyword_hover_has_examples() {
 #[test]
 fn flag_file_completion() {
     let (ws, _, _) = with_flags(&[("Test.psc", "ScriptName Test$0\n")]);
-    let at = |needle: &str| TextSize::new((FLAGS.find(needle).unwrap() + needle.len()) as u32);
+    let at = |needle: &str| TextSize::new(to_u32(FLAGS.find(needle).unwrap() + needle.len()));
     let labels = |offset| -> Vec<String> {
         flag_file_completions(ws.flags(), offset).items.into_iter().map(|i| i.label).collect()
     };

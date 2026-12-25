@@ -37,6 +37,7 @@
 use std::fmt;
 
 use papyrus_parser::{SyntaxKind, SyntaxToken, TextRange};
+use stdx::num::to_usize;
 
 /// How lines are indented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,16 +246,15 @@ pub fn format(text: &str, options: &FormatOptions) -> Result<String, FormatError
     let mut kept = kept_lines(&lines, &skipped);
     kept.iter_mut().zip(&fragment).for_each(|(k, f)| *k |= f);
     let levels = indent_levels(&lines);
-    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut out = String::with_capacity(text.len().saturating_add(text.len() / 8));
     let mut pending_blank = 0usize;
     let mut written_any = false;
 
-    let mut i = 0;
-    while i < lines.len() {
-        let line = &lines[i];
-        if line.is_blank() && !fragment[i] {
-            pending_blank += 1;
-            i += 1;
+    let mut i = 0_usize;
+    while let Some(line) = lines.get(i) {
+        if line.is_blank() && !is_set(&fragment, i) {
+            pending_blank = pending_blank.saturating_add(1);
+            i = i.saturating_add(1);
             continue;
         }
         if written_any && pending_blank > 0 && keep_blank_lines(&lines, &levels, i) {
@@ -265,14 +265,23 @@ pub fn format(text: &str, options: &FormatOptions) -> Result<String, FormatError
         pending_blank = 0;
         // With `max_width`, a statement continued with `\` is laid out
         // again from one line: joined when it fits, broken where it does not.
-        let end = (i + 1..lines.len()).find(|&j| !lines[j].continues()).unwrap_or(lines.len());
+        let end = (i.saturating_add(1)..lines.len())
+            .find(|&j| !line_at(&lines, j).continues())
+            .unwrap_or(lines.len());
         let joinable = options.max_width > 0
-            && end > i + 1
-            && (i..end).all(|j| !kept[j])
-            && lines[i..end].iter().flat_map(|l| &l.tokens).all(|t| !t.kind().is_comment());
-        if joinable {
-            let tokens = lines[i..end]
+            && end > i.saturating_add(1)
+            && (i..end).all(|j| !is_set(&kept, j))
+            && lines
+                .get(i..end)
+                .unwrap_or_default()
                 .iter()
+                .flat_map(|l| &l.tokens)
+                .all(|t| !t.kind().is_comment());
+        if joinable {
+            let tokens = lines
+                .iter()
+                .take(end)
+                .skip(i)
                 .enumerate()
                 .flat_map(|(n, l)| {
                     // The indentation of the continuations goes too.
@@ -284,27 +293,31 @@ pub fn format(text: &str, options: &FormatOptions) -> Result<String, FormatError
                 .filter(|t| t.kind() != SyntaxKind::LINE_CONTINUATION)
                 .copied()
                 .collect();
-            write_line(&mut out, &Line { tokens }, levels[i], options, newline);
+            write_line(&mut out, &Line { tokens }, level_at(&levels, i), options, newline);
             out.push_str(newline);
             written_any = true;
             i = end;
             continue;
         }
-        if kept[i] {
+        if is_set(&kept, i) {
             write_verbatim(&mut out, line);
         } else {
-            write_line(&mut out, line, levels[i], options, newline);
+            write_line(&mut out, line, level_at(&levels, i), options, newline);
         }
         out.push_str(newline);
         written_any = true;
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     if !options.final_newline && out.ends_with(newline) {
-        out.truncate(out.len() - newline.len());
+        out.truncate(out.len().saturating_sub(newline.len()));
     }
     verify(text, &out)?;
     Ok(out)
+}
+
+fn is_set(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
 }
 
 /// The lines in the code of `#[fmt::skip]` attributes, kept as written.
@@ -328,7 +341,7 @@ fn fragment_lines(root: papyrus_parser::SyntaxNode<'_>, lines: &[Line<'_>]) -> V
         if let (Some(first), Some(last)) =
             (lines.iter().position(inside), lines.iter().rposition(inside))
         {
-            fragment[first..=last].fill(true);
+            fragment.iter_mut().take(last.saturating_add(1)).skip(first).for_each(|f| *f = true);
         }
     }
     fragment
@@ -368,6 +381,11 @@ impl<'a> Line<'a> {
         self.significant().all(|t| t.kind().is_comment()) && !self.is_blank()
     }
 
+    /// Starts with a keyword closing a block, like `EndIf`.
+    fn closes_block(&self) -> bool {
+        !self.is_comment_only() && self.first().is_some_and(|t| is_closer(t.kind()))
+    }
+
     /// The line continues a previous one after a `\`.
     fn continues(&self) -> bool {
         self.tokens.first().is_some_and(|t| {
@@ -379,17 +397,17 @@ impl<'a> Line<'a> {
 /// Splits tokens at line breaks. A line continuation token ends its physical
 /// line too, but stays on it.
 fn split_lines<'a>(tokens: impl Iterator<Item = SyntaxToken<'a>>) -> Vec<Line<'a>> {
-    let mut lines = vec![Line { tokens: Vec::new() }];
+    let mut lines = Vec::new();
+    let mut current = Vec::new();
     for tok in tokens {
-        match tok.kind() {
-            SyntaxKind::NEWLINE => lines.push(Line { tokens: Vec::new() }),
-            SyntaxKind::LINE_CONTINUATION => {
-                lines.last_mut().expect("at least one line").tokens.push(tok);
-                lines.push(Line { tokens: Vec::new() });
-            }
-            _ => lines.last_mut().expect("at least one line").tokens.push(tok),
+        if tok.kind() != SyntaxKind::NEWLINE {
+            current.push(tok);
+        }
+        if matches!(tok.kind(), SyntaxKind::NEWLINE | SyntaxKind::LINE_CONTINUATION) {
+            lines.push(Line { tokens: std::mem::take(&mut current) });
         }
     }
+    lines.push(Line { tokens: current });
     lines
 }
 
@@ -414,15 +432,15 @@ fn is_closer(kind: SyntaxKind) -> bool {
 /// property (but not for the header and end keyword of the state or property).
 fn token_level(tok: SyntaxToken<'_>) -> usize {
     use SyntaxKind::*;
-    let mut level = 0;
+    let mut level = 0_usize;
     let mut child_kind = None;
     for anc in tok.ancestors() {
         match anc.kind() {
-            BLOCK => level += 1,
+            BLOCK => level = level.saturating_add(1),
             STATE | PROPERTY
                 if matches!(child_kind, Some(FUNCTION | EVENT | VAR_DECL | PROPERTY | IMPORT)) =>
             {
-                level += 1;
+                level = level.saturating_add(1);
             }
             _ => {}
         }
@@ -434,13 +452,10 @@ fn token_level(tok: SyntaxToken<'_>) -> usize {
 fn indent_levels(lines: &[Line<'_>]) -> Vec<usize> {
     let mut levels: Vec<usize> = lines.iter().map(|l| l.first().map_or(0, token_level)).collect();
     // Continuation lines are one level deeper than the line they continue.
-    for i in 1..lines.len() {
-        if lines[i].continues() {
-            let mut start = i;
-            while start > 0 && lines[start].continues() {
-                start -= 1;
-            }
-            levels[i] = levels[start] + 1;
+    for (i, line) in lines.iter().enumerate().skip(1) {
+        if line.continues() {
+            let level = level_at(&levels, statement_start(lines, i)).saturating_add(1);
+            set_level(&mut levels, i, level);
         }
     }
     // Comment lines take the level of what they document: a `{ doc }` the
@@ -448,64 +463,72 @@ fn indent_levels(lines: &[Line<'_>]) -> Vec<usize> {
     // next code line (one deeper before a closing keyword: the comment is the
     // last line of the block).
     for i in (0..lines.len()).rev() {
-        if !lines[i].is_comment_only() || lines[i].continues() {
+        if !line_at(lines, i).is_comment_only() || line_at(lines, i).continues() {
             continue;
         }
-        let is_doc = lines[i].first().is_some_and(|t| t.kind() == SyntaxKind::DOC_COMMENT);
-        levels[i] = if is_doc {
+        let is_doc = line_at(lines, i).first().is_some_and(|t| t.kind() == SyntaxKind::DOC_COMMENT);
+        let level = if is_doc {
             (0..i)
                 .rev()
-                .find(|&j| !lines[j].is_blank() && !lines[j].is_comment_only())
+                .find(|&j| !line_at(lines, j).is_blank() && !line_at(lines, j).is_comment_only())
                 // The first line of a declaration continued with `\`.
-                .map(|mut j| {
-                    while j > 0 && lines[j].continues() {
-                        j -= 1;
-                    }
-                    j
-                })
-                .map_or(0, |j| levels[j])
+                .map_or(0, |j| level_at(&levels, statement_start(lines, j)))
         } else {
-            match (i + 1..lines.len()).find(|&j| !lines[j].is_blank()) {
-                Some(j) => {
-                    let next = lines[j].first().expect("non blank");
-                    if !lines[j].is_comment_only() && is_closer(next.kind()) {
-                        levels[j] + 1
-                    } else {
-                        levels[j]
-                    }
+            match lines.iter().enumerate().skip(i.saturating_add(1)).find(|(_, l)| !l.is_blank()) {
+                Some((j, next)) => {
+                    level_at(&levels, j).saturating_add(usize::from(next.closes_block()))
                 }
                 None => 0,
             }
         };
+        set_level(&mut levels, i, level);
     }
     levels
 }
 
 /// Blank lines before line `i` are kept unless they open or close a block.
 fn keep_blank_lines(lines: &[Line<'_>], levels: &[usize], i: usize) -> bool {
-    let Some(mut prev) = (0..i).rev().find(|&j| !lines[j].is_blank()) else { return false };
+    let Some(prev) = (0..i).rev().find(|&j| !line_at(lines, j).is_blank()) else { return false };
     // The first line of a statement continued with `\`.
-    while prev > 0 && lines[prev].continues() {
-        prev -= 1;
+    let prev = statement_start(lines, prev);
+    let opens =
+        level_at(levels, i) > level_at(levels, prev) && !line_at(lines, prev).is_comment_only();
+    !line_at(lines, i).closes_block() && !opens
+}
+
+/// The line `i`; an empty one if there is none.
+fn line_at<'l, 'a>(lines: &'l [Line<'a>], i: usize) -> &'l Line<'a> {
+    static NONE: Line<'static> = Line { tokens: Vec::new() };
+    lines.get(i).unwrap_or(&NONE)
+}
+
+fn level_at(levels: &[usize], i: usize) -> usize {
+    levels.get(i).copied().unwrap_or(0)
+}
+
+fn set_level(levels: &mut [usize], i: usize, level: usize) {
+    if let Some(slot) = levels.get_mut(i) {
+        *slot = level;
     }
-    let next_first = lines[i].first().expect("non blank");
-    let closes = !lines[i].is_comment_only() && is_closer(next_first.kind());
-    let opens = levels[i] > levels[prev] && !lines[prev].is_comment_only();
-    !closes && !opens
+}
+
+/// The first line of the statement of line `i`, which `\` may continue.
+fn statement_start(lines: &[Line<'_>], i: usize) -> usize {
+    (1..=i).rev().find(|&i| !line_at(lines, i).continues()).unwrap_or(0)
 }
 
 /// The indentation of `level`.
 fn indentation(level: usize, options: &FormatOptions) -> String {
     match options.indent {
         Indent::Tabs => "\t".repeat(level),
-        Indent::Spaces(n) => " ".repeat(level * n as usize),
+        Indent::Spaces(n) => " ".repeat(level.saturating_mul(to_usize(n))),
     }
 }
 
 /// The display width of a line, tabs counting as one indentation level.
 fn width(s: &str, options: &FormatOptions) -> usize {
     let tab = match options.indent {
-        Indent::Spaces(n) => n as usize,
+        Indent::Spaces(n) => to_usize(n),
         Indent::Tabs => 4,
     };
     s.chars().map(|c| if c == '\t' { tab } else { 1 }).sum()
@@ -538,13 +561,16 @@ fn write_line(
     // Like rustfmt: lines over `max_width` break, here with `\`, and the
     // continuations are one level deeper.
     // A line continuing another is already one level deeper.
-    let continuation = indentation(if line.continues() { level } else { level + 1 }, options);
+    let continuation =
+        indentation(if line.continues() { level } else { level.saturating_add(1) }, options);
     let mut start = 0;
-    let mut prefix_width = 0;
+    let mut prefix_width = 0_usize;
     loop {
-        let fits =
-            |p: usize| prefix_width + width(&buf[start..p], options) + 2 <= options.max_width;
-        if prefix_width + width(&buf[start..], options) <= options.max_width {
+        let fits = |p: usize| {
+            prefix_width.saturating_add(width(&buf[start..p], options)).saturating_add(2)
+                <= options.max_width
+        };
+        if prefix_width.saturating_add(width(&buf[start..], options)) <= options.max_width {
             break;
         }
         let candidates = || breaks.iter().copied().filter(|&p| p > start && p < buf.len());
@@ -555,7 +581,7 @@ fn write_line(
         out.push_str(" \\");
         out.push_str(newline);
         out.push_str(&continuation);
-        start = at + (buf[at..].len() - buf[at..].trim_start().len());
+        start = buf.len().saturating_sub(buf[at..].trim_start().len());
         prefix_width = width(&continuation, options);
     }
     out.push_str(&buf[start..]);
@@ -564,10 +590,11 @@ fn write_line(
 /// The parts of a normalized attribute with arguments:
 /// `; #[allow(a, b)] why` → (`; #[allow(`, [`a`, `b`], `why`).
 fn attribute_parts(attr: &str) -> Option<(&str, Vec<&str>, &str)> {
+    let (attr, reason) = attr.split_once(")]")?;
     let open = attr.find('(')?;
-    let close = attr.find(")]")?;
-    let args = attr[open + 1..close].split(", ").filter(|a| !a.is_empty()).collect();
-    Some((&attr[..=open], args, attr[close + 2..].trim()))
+    let (prefix, args) = attr.split_at_checked(open.checked_add(1)?)?;
+    let args = args.split(", ").filter(|a| !a.is_empty()).collect();
+    Some((prefix, args, reason.trim()))
 }
 
 /// An attribute alone on its line over `max_width`: one attribute per line,
@@ -583,24 +610,27 @@ fn split_attribute(
     }
     let comment = line.first()?;
     let attr = papyrus_parser::attrs::normalize(comment.text())?;
-    if width(indent, options) + width(&attr, options) <= options.max_width {
+    if width(indent, options).saturating_add(width(&attr, options)) <= options.max_width {
         return None;
     }
     let (prefix, args, rest) = attribute_parts(&attr)?;
     let fits = |chunk: &[&str], last: bool| {
-        let reason = if last && !rest.is_empty() { rest.len() + 1 } else { 0 };
-        width(indent, options) + prefix.len() + chunk.join(", ").len() + 2 + reason
+        let reason = if last && !rest.is_empty() { rest.len().saturating_add(1) } else { 0 };
+        [width(indent, options), prefix.len(), chunk.join(", ").len(), 2, reason]
+            .iter()
+            .sum::<usize>()
             <= options.max_width
     };
-    let mut chunks: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut chunks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
     for arg in args {
-        let current = chunks.last_mut().expect("one chunk");
         current.push(arg);
-        if current.len() > 1 && !fits(current, false) {
+        if current.len() > 1 && !fits(&current, false) {
             current.pop();
-            chunks.push(vec![arg]);
+            chunks.push(std::mem::replace(&mut current, vec![arg]));
         }
     }
+    chunks.push(current);
     if chunks.len() < 2 {
         return None;
     }
@@ -609,8 +639,11 @@ fn split_attribute(
         .iter()
         .enumerate()
         .map(|(i, chunk)| {
-            let reason =
-                if i + 1 == count && !rest.is_empty() { format!(" {rest}") } else { String::new() };
+            let reason = if i.saturating_add(1) == count && !rest.is_empty() {
+                format!(" {rest}")
+            } else {
+                String::new()
+            };
             format!("{indent}{prefix}{})]{reason}", chunk.join(", "))
         })
         .collect();

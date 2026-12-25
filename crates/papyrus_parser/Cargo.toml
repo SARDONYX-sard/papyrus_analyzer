@@ -12,6 +12,7 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
+stdx.workspace = true
 papyrus_lexer.workspace = true
 text-size.workspace     = true
 

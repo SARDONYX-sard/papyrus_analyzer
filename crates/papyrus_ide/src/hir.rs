@@ -7,11 +7,14 @@
 //! the HIR (such as [type checking](crate::typeck)) report precise
 //! locations. Syntax errors lower to [`Expr::Missing`].
 
+use std::sync::LazyLock;
+
 use papyrus_intern::Name;
 use papyrus_parser::{
     SyntaxKind, SyntaxNode, TextRange,
     ast::{self, AstNode},
 };
+use stdx::num::{to_u32, to_usize};
 
 use crate::{
     index::TypeRef,
@@ -298,27 +301,35 @@ pub struct Body {
 impl Body {
     /// An expression.
     pub fn expr(&self, id: ExprId) -> &Expr {
-        &self.exprs[id.0 as usize].0
+        static MISSING: Expr = Expr::Missing;
+        self.exprs.get(to_usize(id.0)).map_or(&MISSING, |(e, _)| e)
     }
 
     /// The source range of an expression.
     pub fn expr_range(&self, id: ExprId) -> TextRange {
-        self.exprs[id.0 as usize].1
+        self.exprs.get(to_usize(id.0)).map_or(TextRange::default(), |(_, range)| *range)
     }
 
     /// A statement.
     pub fn stmt(&self, id: StmtId) -> &Stmt {
-        &self.stmts[id.0 as usize].0
+        static NONE: Stmt = Stmt::Return(None);
+        self.stmts.get(to_usize(id.0)).map_or(&NONE, |(s, _)| s)
     }
 
     /// The source range of a statement.
     pub fn stmt_range(&self, id: StmtId) -> TextRange {
-        self.stmts[id.0 as usize].1
+        self.stmts.get(to_usize(id.0)).map_or(TextRange::default(), |(_, range)| *range)
     }
 
     /// A local variable.
     pub fn local(&self, id: LocalId) -> &LocalData {
-        &self.locals[id.0 as usize]
+        static NONE: LazyLock<LocalData> = LazyLock::new(|| LocalData {
+            name: Name::new(""),
+            ty: None,
+            range: TextRange::default(),
+            is_param: false,
+        });
+        self.locals.get(to_usize(id.0)).unwrap_or(&NONE)
     }
 
     /// Lowers a `FUNCTION` or `EVENT` node. Native callables have no body
@@ -377,13 +388,15 @@ struct Lower<'s, 'a> {
 
 impl<'a> Lower<'_, 'a> {
     fn alloc_expr(&mut self, expr: Expr, range: TextRange) -> ExprId {
+        let id = ExprId(to_u32(self.body.exprs.len()));
         self.body.exprs.push((expr, range));
-        ExprId(self.body.exprs.len() as u32 - 1)
+        id
     }
 
     fn alloc_stmt(&mut self, stmt: Stmt, range: TextRange) -> StmtId {
+        let id = StmtId(to_u32(self.body.stmts.len()));
         self.body.stmts.push((stmt, range));
-        StmtId(self.body.stmts.len() as u32 - 1)
+        id
     }
 
     fn missing(&mut self, range: TextRange) -> ExprId {
@@ -391,7 +404,7 @@ impl<'a> Lower<'_, 'a> {
     }
 
     fn local_at(&self, range: TextRange) -> Option<LocalId> {
-        self.body.locals.iter().position(|l| l.range == range).map(|i| LocalId(i as u32))
+        self.body.locals.iter().position(|l| l.range == range).map(|i| LocalId(to_u32(i)))
     }
 
     fn block(&mut self, block: Option<ast::Block<'a>>) -> Vec<StmtId> {

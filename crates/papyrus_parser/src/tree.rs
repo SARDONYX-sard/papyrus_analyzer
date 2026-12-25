@@ -13,6 +13,7 @@
 
 use std::fmt::{self, Write as _};
 
+use stdx::num::{to_u32, to_usize};
 use text_size::{TextRange, TextSize};
 
 use crate::SyntaxKind;
@@ -40,8 +41,21 @@ impl SyntaxTree {
     /// tree was built from.
     pub fn root<'a>(&'a self, text: &'a str) -> SyntaxNode<'a> {
         debug_assert!(!self.elems.is_empty(), "empty syntax tree");
-        debug_assert_eq!(self.elems[0].end as usize, text.len(), "tree built from another text");
+        debug_assert_eq!(to_usize(self.elem(0).end), text.len(), "tree built from another text");
         SyntaxNode { tree: self, text, idx: 0 }
+    }
+
+    /// The element `idx`. Those of nodes and tokens always exist; any other is
+    /// empty, and nothing comes after it.
+    fn elem(&self, idx: u32) -> &Elem {
+        static NONE: Elem = Elem {
+            kind: SyntaxKind::ERROR,
+            start: 0,
+            end: 0,
+            parent: NO_PARENT,
+            subtree_end: u32::MAX,
+        };
+        self.elems.get(to_usize(idx)).unwrap_or(&NONE)
     }
 
     /// Number of elements (nodes and tokens) in the tree.
@@ -71,32 +85,41 @@ impl TreeBuilder {
     }
 
     pub(crate) fn start_node(&mut self, kind: SyntaxKind) {
-        let idx = self.elems.len() as u32;
+        let idx = to_u32(self.elems.len());
         let parent = self.stack.last().copied().unwrap_or(NO_PARENT);
         self.elems.push(Elem {
             kind,
             start: self.offset,
             end: self.offset,
             parent,
-            subtree_end: idx + 1,
+            subtree_end: idx.saturating_add(1),
         });
         self.stack.push(idx);
     }
 
     pub(crate) fn finish_node(&mut self) {
-        let idx = self.stack.pop().expect("unbalanced finish_node") as usize;
-        let len = self.elems.len() as u32;
-        let elem = &mut self.elems[idx];
-        elem.end = self.offset;
-        elem.subtree_end = len;
+        let idx = self.stack.pop();
+        debug_assert!(idx.is_some(), "unbalanced finish_node");
+        let len = to_u32(self.elems.len());
+        if let Some(elem) = idx.and_then(|idx| self.elems.get_mut(to_usize(idx))) {
+            elem.end = self.offset;
+            elem.subtree_end = len;
+        }
     }
 
     pub(crate) fn token(&mut self, kind: SyntaxKind, len: u32) {
-        let idx = self.elems.len() as u32;
-        let parent = *self.stack.last().expect("token outside of any node");
+        let idx = to_u32(self.elems.len());
+        let parent = self.stack.last().copied().unwrap_or(NO_PARENT);
+        debug_assert_ne!(parent, NO_PARENT, "token outside of any node");
         let start = self.offset;
-        self.offset += len;
-        self.elems.push(Elem { kind, start, end: self.offset, parent, subtree_end: idx + 1 });
+        self.offset = self.offset.saturating_add(len);
+        self.elems.push(Elem {
+            kind,
+            start,
+            end: self.offset,
+            parent,
+            subtree_end: idx.saturating_add(1),
+        });
     }
 
     pub(crate) fn is_inside_node(&self) -> bool {
@@ -138,7 +161,7 @@ macro_rules! common_impls {
     ($ty:ident) => {
         impl<'a> $ty<'a> {
             fn elem(&self) -> &'a Elem {
-                &self.tree.elems[self.idx as usize]
+                self.tree.elem(self.idx)
             }
 
             /// The kind of this element.
@@ -155,7 +178,7 @@ macro_rules! common_impls {
             /// The source text covered by this element, trivia included.
             pub fn text(&self) -> &'a str {
                 let e = self.elem();
-                &self.text[e.start as usize..e.end as usize]
+                self.text.get(to_usize(e.start)..to_usize(e.end)).unwrap_or_default()
             }
 
             /// The parent node, `None` for the root.
@@ -178,7 +201,7 @@ macro_rules! common_impls {
                 let e = self.elem();
                 let next = e.subtree_end;
                 let parent = e.parent;
-                let next_elem = self.tree.elems.get(next as usize)?;
+                let next_elem = self.tree.elems.get(to_usize(next))?;
                 (next_elem.parent == parent && parent != NO_PARENT)
                     .then(|| element(self.tree, self.text, next))
             }
@@ -222,7 +245,7 @@ common_impls!(SyntaxNode);
 common_impls!(SyntaxToken);
 
 fn element<'a>(tree: &'a SyntaxTree, text: &'a str, idx: u32) -> SyntaxElement<'a> {
-    if tree.elems[idx as usize].kind.is_token() {
+    if tree.elem(idx).kind.is_token() {
         SyntaxElement::Token(SyntaxToken { tree, text, idx })
     } else {
         SyntaxElement::Node(SyntaxNode { tree, text, idx })
@@ -247,7 +270,12 @@ impl<'a> SyntaxNode<'a> {
     /// Iterates over the direct children, nodes and tokens.
     pub fn children_with_tokens(&self) -> Children<'a> {
         let e = self.elem();
-        Children { tree: self.tree, text: self.text, next: self.idx + 1, end: e.subtree_end }
+        Children {
+            tree: self.tree,
+            text: self.text,
+            next: self.idx.saturating_add(1),
+            end: e.subtree_end,
+        }
     }
 
     /// Iterates over the direct child nodes.
@@ -296,7 +324,7 @@ impl<'a> SyntaxNode<'a> {
         let (tree, text) = (self.tree, self.text);
         (self.idx..self.elem().subtree_end)
             .rev()
-            .find(|&i| tree.elems[i as usize].kind.is_token())
+            .find(|&i| tree.elem(i).kind.is_token())
             .map(|idx| SyntaxToken { tree, text, idx })
     }
 
@@ -323,15 +351,21 @@ impl<'a> SyntaxNode<'a> {
         }
 
         let off = u32::from(offset);
-        let elems = &self.tree.elems[self.idx as usize..self.elem().subtree_end as usize];
+        let subtree = to_usize(self.idx)..to_usize(self.elem().subtree_end);
+        let elems = self.tree.elems.get(subtree).unwrap_or_default();
         // In pre-order, `start` is monotonic, and tokens are never empty, so the
         // token covering `offset` is the last token starting at or before it.
         let n = elems.partition_point(|e| e.start <= off);
-        let Some(i) = (0..n).rev().find(|&i| elems[i].kind.is_token()) else {
+        let mut before = elems.iter().take(n).enumerate().rev();
+        let Some((i, elem)) = before.find(|(_, e)| e.kind.is_token()) else {
             return TokenAtOffset::None;
         };
-        let tok = SyntaxToken { tree: self.tree, text: self.text, idx: self.idx + i as u32 };
-        if elems[i].start == off
+        let tok = SyntaxToken {
+            tree: self.tree,
+            text: self.text,
+            idx: self.idx.saturating_add(to_u32(i)),
+        };
+        if elem.start == off
             && let Some(prev) = tok.prev_token().filter(|p| p.idx > self.idx)
         {
             return TokenAtOffset::Between(prev, tok);
@@ -360,19 +394,19 @@ impl<'a> SyntaxNode<'a> {
         for el in self.descendants_with_tokens() {
             let idx = el.index();
             while let Some(&top) = stack.last() {
-                if idx >= self.tree.elems[top as usize].subtree_end {
+                if idx >= self.tree.elem(top).subtree_end {
                     stack.pop();
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                 } else {
                     break;
                 }
             }
-            let _ = write!(out, "{:indent$}", "", indent = depth * 2);
+            let _ = write!(out, "{:indent$}", "", indent = depth.saturating_mul(2));
             match el {
                 SyntaxElement::Node(n) => {
                     let _ = writeln!(out, "{:?}@{:?}", n.kind(), n.text_range());
                     stack.push(idx);
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                 }
                 SyntaxElement::Token(t) => {
                     let _ = writeln!(out, "{:?}@{:?} {:?}", t.kind(), t.text_range(), t.text());
@@ -387,18 +421,18 @@ impl<'a> SyntaxToken<'a> {
     /// The next token in source order, crossing node boundaries.
     pub fn next_token(&self) -> Option<SyntaxToken<'a>> {
         let tree = self.tree;
-        (self.idx as usize + 1..tree.elems.len())
-            .find(|&i| tree.elems[i].kind.is_token())
-            .map(|i| SyntaxToken { tree, text: self.text, idx: i as u32 })
+        (self.idx.saturating_add(1)..to_u32(tree.elems.len()))
+            .find(|&i| tree.elem(i).kind.is_token())
+            .map(|idx| SyntaxToken { tree, text: self.text, idx })
     }
 
     /// The previous token in source order, crossing node boundaries.
     pub fn prev_token(&self) -> Option<SyntaxToken<'a>> {
         let tree = self.tree;
-        (0..self.idx as usize).rev().find(|&i| tree.elems[i].kind.is_token()).map(|i| SyntaxToken {
+        (0..self.idx).rev().find(|&i| tree.elem(i).kind.is_token()).map(|idx| SyntaxToken {
             tree,
             text: self.text,
-            idx: i as u32,
+            idx,
         })
     }
 }
@@ -461,7 +495,7 @@ impl<'a> Iterator for Children<'a> {
             return None;
         }
         let idx = self.next;
-        self.next = self.tree.elems[idx as usize].subtree_end;
+        self.next = self.tree.elem(idx).subtree_end;
         Some(element(self.tree, self.text, idx))
     }
 }

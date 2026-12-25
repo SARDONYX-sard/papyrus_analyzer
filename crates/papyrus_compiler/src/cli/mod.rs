@@ -181,9 +181,9 @@ impl Args {
                 out.targets.push(arg.clone());
                 continue;
             }
-            let (name, inline) = match opt.find(['=', ':']) {
+            let (name, inline) = match opt.split_once(['=', ':']) {
                 // Keep `C:\` in values: split at the first separator only.
-                Some(i) => (&opt[..i], Some(opt[i + 1..].to_owned())),
+                Some((name, value)) => (name, Some(value.to_owned())),
                 None => (opt, None),
             };
             let mut value = || {
@@ -313,7 +313,7 @@ pub fn run_args(args: &Args) -> i32 {
         println!(
             "\nBatch compile of {} files finished. {} succeeded, {failed} failed.",
             scripts.len(),
-            scripts.len() - failed
+            scripts.len().saturating_sub(failed)
         );
     }
     i32::from(failed > 0)

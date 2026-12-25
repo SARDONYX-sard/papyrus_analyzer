@@ -32,6 +32,7 @@ use papyrus_pex::{
     pex::{FunctionInfo, Object, OpCode, Property, StringId, UserFlag, VariableValue},
 };
 use rustc_hash::FxHashMap;
+use stdx::num::to_u16;
 
 use crate::ast::{Expr, Text, indent};
 
@@ -104,7 +105,7 @@ fn case_insensitive_keys(pex: &PexFile<'_>) -> Vec<StringId> {
     pex.string_table
         .iter()
         .enumerate()
-        .map(|(i, s)| *first.entry(NoCase(s.as_bytes())).or_insert(StringId(i as u16)))
+        .map(|(i, s)| *first.entry(NoCase(s.as_bytes())).or_insert(StringId(to_u16(i))))
         .collect()
 }
 
@@ -273,10 +274,11 @@ impl<'p> Writer<'p> {
         if let (Some(get), None) = (&p.read_handler, &p.write_handler)
             && let [inst] = get.instructions.as_slice()
             && inst.opcode == OpCode::Ret
-            && !matches!(inst.args[0], VariableValue::Identifier(_))
+            && let Some(value) = inst.args.first()
+            && !matches!(value, VariableValue::Identifier(_))
         {
             let _ = write!(out, "{ty} Property {name}");
-            self.initial_value(out, &inst.args[0]);
+            self.initial_value(out, value);
             out.push_str(" AutoReadOnly");
             self.flags(out, p.user_flags);
             out.push('\n');
@@ -331,7 +333,7 @@ impl<'p> Writer<'p> {
             return;
         }
         let stmts = body::decompile(&self.cx, info);
-        ast::write_block(out, &stmts, depth + 1);
+        ast::write_block(out, &stmts, depth.saturating_add(1));
         indent(out, depth);
         out.push_str(if event { "EndEvent\n" } else { "EndFunction\n" });
     }

@@ -11,6 +11,7 @@ license.workspace      = true
 doctest = false
 
 [dependencies]
+stdx.workspace = true
 papyrus_pex.workspace = true
 
 rustc-hash.workspace = true

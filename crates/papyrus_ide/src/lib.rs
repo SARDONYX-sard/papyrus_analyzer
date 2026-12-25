@@ -24,6 +24,8 @@ pub mod typeck;
 
 use std::path::Path;
 
+use stdx::num::to_usize;
+
 pub use papyrus_parser::{TextRange, TextSize};
 
 pub use crate::{
@@ -88,10 +90,8 @@ fn windows_1252(b: u8) -> char {
         '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
         'ž', 'Ÿ',
     ];
-    match b {
-        0x80..=0x9F => HIGH[(b - 0x80) as usize],
-        _ => b as char,
-    }
+    let high = b.checked_sub(0x80).and_then(|i| HIGH.get(usize::from(i)));
+    high.copied().unwrap_or(char::from(b))
 }
 
 /// Reads and decodes a script file.
@@ -105,7 +105,7 @@ pub fn read_file_with_time(path: &Path) -> Option<(String, Option<std::time::Sys
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok();
-    let mut bytes = Vec::with_capacity(meta.as_ref().map_or(0, |m| m.len() as usize));
+    let mut bytes = Vec::with_capacity(meta.as_ref().map_or(0, |m| to_usize(m.len())));
     file.read_to_end(&mut bytes).ok()?;
     Some((decode_owned(bytes), meta.and_then(|m| m.modified().ok())))
 }

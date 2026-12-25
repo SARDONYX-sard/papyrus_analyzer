@@ -131,3 +131,13 @@ todo         = "warn"
 
 rc_buffer     = "warn"
 str_to_string = "warn"
+
+# No panic, and no silent loss of numbers
+arithmetic_side_effects = "deny"
+as_conversions          = "deny"
+expect_used             = "deny"
+float_cmp               = "deny"
+indexing_slicing        = "deny"
+panic                   = "deny"
+unwrap_in_result        = "deny"
+unwrap_used             = "deny"

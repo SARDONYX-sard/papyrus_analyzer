@@ -20,6 +20,7 @@ use papyrus_ide::{
     hir::{Body, Expr, ExprId, Literal, LocalId, Stmt, UnaryOp},
     sema::Sema,
 };
+use stdx::num::to_usize;
 
 use crate::{Group, Lint, bodies};
 
@@ -40,7 +41,7 @@ fn run(sema: &Sema<'_>, out: &mut Vec<Diagnostic>) {
         for (expr, _) in &body.exprs {
             let Expr::Index { base, index } = expr else { continue };
             let Expr::Local(local) = body.expr(*base) else { continue };
-            let Some(len) = lengths[local.0 as usize] else { continue };
+            let Some(&Some(len)) = lengths.get(to_usize(local.0)) else { continue };
             let Some(i) = constant(sema, &body, *index) else { continue };
             if (0..len).contains(&i) {
                 continue;
@@ -52,7 +53,7 @@ fn run(sema: &Sema<'_>, out: &mut Vec<Diagnostic>) {
                     "index {i} is out of bounds: `{}` has {len} element{} ({})",
                     body.local(*local).name,
                     if len == 1 { "" } else { "s" },
-                    if len == 1 { "0".to_owned() } else { format!("0-{}", len - 1) }
+                    if len == 1 { "0".to_owned() } else { format!("0-{}", len.saturating_sub(1)) }
                 ),
             ));
         }
@@ -69,7 +70,7 @@ fn known_lengths(sema: &Sema<'_>, body: &Body) -> Vec<Option<i64>> {
             Expr::New { size, .. } => constant(sema, body, *size),
             _ => None,
         });
-        let slot = &mut lengths[local.0 as usize];
+        let Some(slot) = lengths.get_mut(to_usize(local.0)) else { return };
         *slot = match *slot {
             None => Some(size),
             Some(known) if known == size => Some(known),
@@ -87,8 +88,8 @@ fn known_lengths(sema: &Sema<'_>, body: &Body) -> Vec<Option<i64>> {
             _ => {}
         }
     }
-    (lengths.into_iter().enumerate())
-        .map(|(i, len)| len.flatten().filter(|_| !body.locals[i].is_param))
+    (lengths.into_iter().zip(&body.locals))
+        .map(|(len, local)| len.flatten().filter(|_| !local.is_param))
         .collect()
 }
 
@@ -98,11 +99,11 @@ fn constant(sema: &Sema<'_>, body: &Body, expr: ExprId) -> Option<i64> {
         Expr::Literal(Literal::Int) => {
             let text = &sema.text[body.expr_range(expr)];
             match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok().map(|v| i64::from(v as i32)),
+                Some(hex) => u32::from_str_radix(hex, 16).ok().map(|v| i64::from(v.cast_signed())),
                 None => text.parse().ok(),
             }
         }
-        Expr::Unary { op: UnaryOp::Neg, expr } => constant(sema, body, *expr).map(|v| -v),
+        Expr::Unary { op: UnaryOp::Neg, expr } => constant(sema, body, *expr)?.checked_neg(),
         _ => None,
     }
 }

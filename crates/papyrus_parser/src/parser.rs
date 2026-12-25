@@ -59,7 +59,7 @@ impl<'t> Parser<'t> {
             tokens,
             pos: 0,
             fuel: Cell::new(FUEL),
-            events: Vec::with_capacity(tokens.len() * 2),
+            events: Vec::with_capacity(tokens.len().saturating_mul(2)),
             errors: Vec::new(),
             eof_offset: text_len,
         }
@@ -81,7 +81,9 @@ impl<'t> Parser<'t> {
     }
 
     pub(crate) fn close(&mut self, m: MarkOpened, kind: SyntaxKind) -> MarkClosed {
-        self.events[m.index] = Event::Open { kind };
+        if let Some(event) = self.events.get_mut(m.index) {
+            *event = Event::Open { kind };
+        }
         self.events.push(Event::Close);
         MarkClosed { index: m.index }
     }
@@ -91,8 +93,8 @@ impl<'t> Parser<'t> {
     pub(crate) fn nth(&self, lookahead: usize) -> SyntaxKind {
         let fuel = self.fuel.get();
         assert!(fuel != 0, "parser is stuck at token {}", self.pos);
-        self.fuel.set(fuel - 1);
-        self.tokens.get(self.pos + lookahead).map_or(SyntaxKind::EOF, |t| t.kind)
+        self.fuel.set(fuel.saturating_sub(1));
+        self.tokens.get(self.pos.saturating_add(lookahead)).map_or(SyntaxKind::EOF, |t| t.kind)
     }
 
     pub(crate) fn current(&self) -> SyntaxKind {
@@ -131,7 +133,7 @@ impl<'t> Parser<'t> {
         assert!(!self.eof(), "advance past the end of input");
         self.fuel.set(FUEL);
         self.events.push(Event::Advance);
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
     }
 
     pub(crate) fn eat(&mut self, kind: SyntaxKind) -> bool {

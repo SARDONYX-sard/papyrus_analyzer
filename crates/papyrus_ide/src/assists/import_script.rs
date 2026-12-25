@@ -17,6 +17,7 @@ use papyrus_parser::{
     SyntaxKind, TextRange, TextSize,
     ast::{self, AstNode},
 };
+use stdx::num::to_u32;
 
 use super::{Assist, AssistCtx, AssistKind, TextEdit, line_range};
 use crate::{FileId, sema::Def};
@@ -133,8 +134,9 @@ fn import_position(ctx: &AssistCtx<'_>) -> Option<TextSize> {
         last_import.last().or_else(|| header.into_iter().chain(docs).max_by_key(|r| r.end()))?;
     // The end of its line.
     let end = usize::from(anchor.end());
-    let line_end = sema.text[end..].find(['\r', '\n']).map_or(sema.text.len(), |i| end + i);
-    Some(TextSize::new(line_end as u32))
+    let line_end =
+        sema.text[end..].find(['\r', '\n']).map_or(sema.text.len(), |i| end.saturating_add(i));
+    Some(TextSize::new(to_u32(line_end)))
 }
 
 #[cfg(test)]

@@ -107,7 +107,7 @@ impl Writer {
     }
 
     fn instruction(&mut self, instruction: &Instruction) -> Result<(), Error> {
-        self.u8(instruction.opcode as u8);
+        self.u8(instruction.opcode.to_u8());
         // The count of the arguments of calls is one of the `args`.
         instruction.args.iter().try_for_each(|arg| self.value(arg))
     }
@@ -175,8 +175,12 @@ impl Writer {
         self.list(&object.variables, Self::variable)?;
         self.list(&object.properties, Self::property)?;
         self.list(&object.states, Self::state)?;
-        let size = (self.bytes.len() - size_offset) as u32;
-        self.bytes[size_offset..size_offset + 4].copy_from_slice(&size.to_be_bytes());
+        if let Some((size, rest)) =
+            self.bytes.get_mut(size_offset..).and_then(<[u8]>::split_first_chunk_mut::<4>)
+        {
+            let len = rest.len().saturating_add(size.len());
+            *size = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
+        }
         Ok(())
     }
 
@@ -190,7 +194,7 @@ impl Writer {
         self.string_id(f.object_name);
         self.string_id(f.state_name);
         self.string_id(f.function_name);
-        self.u8(f.function_type as u8);
+        self.u8(f.function_type.to_u8());
         self.list(&f.instruction_line_numbers, |w, &line| {
             w.u16(line);
             Ok(())

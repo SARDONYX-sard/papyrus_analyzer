@@ -26,6 +26,7 @@
 use std::{collections::VecDeque, io::Write as _, sync::LazyLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::num::to_usize;
 
 use papyrus_ide::{
     FileId, LineIndex, TextRange,
@@ -69,7 +70,7 @@ impl<'a> ScriptCx<'a> {
 
     /// The one-based line of an offset.
     pub(crate) fn line(&self, range: TextRange) -> u32 {
-        self.lines.line_col(self.sema.text, range.start()).line + 1
+        self.lines.line_col(self.sema.text, range.start()).line.saturating_add(1)
     }
 
     /// The hidden variable of the auto property `property`.
@@ -82,13 +83,14 @@ impl<'a> ScriptCx<'a> {
     /// A new temporary: `::temp0`, `::temp1`...
     fn next_temp(&mut self) -> Name {
         let n = self.temps;
-        self.temps += 1;
+        self.temps = self.temps.saturating_add(1);
         // "::temp" and at most 10 digits, formatted on the stack.
         let mut buf = [0u8; 16];
         let mut rest = &mut buf[..];
         let _ = write!(rest, "::temp{n}");
-        let len = 16 - rest.len();
-        Name::new(std::str::from_utf8(&buf[..len]).expect("ASCII"))
+        let free = rest.len();
+        let name = buf.get(..buf.len().saturating_sub(free)).unwrap_or_default();
+        Name::new(std::str::from_utf8(name).unwrap_or_default())
     }
 }
 
@@ -252,15 +254,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// A call: the fixed operands of `opcode`, then the arguments.
     fn call_op<const N: usize>(&mut self, opcode: OpCode, fixed: [Operand; N], args: &[Val]) {
-        let mut ops = Vec::with_capacity(N + args.len());
+        let mut ops = Vec::with_capacity(N.saturating_add(args.len()));
         ops.extend(fixed);
         ops.extend(args.iter().map(|a| a.op.clone()));
         self.code.push((Inst::Op { opcode, args: ops }, self.line));
     }
 
     fn label(&mut self) -> Label {
-        self.labels += 1;
-        Label(self.labels - 1)
+        self.labels = self.labels.saturating_add(1);
+        Label(self.labels.saturating_sub(1))
     }
 
     fn jump(&mut self, opcode: OpCode, cond: Option<Operand>, target: Label) {
@@ -277,9 +279,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     // === Slots ===
 
+    /// Adds a temporary to the current scope.
+    fn push_temp(&mut self, slot: Slot) {
+        if let Some(scope) = self.scopes.get_mut(self.current) {
+            scope.temps.push(slot);
+        }
+    }
+
     fn new_temp(&mut self, ty: VTy) -> Name {
         let name = self.cx.next_temp();
-        self.scopes[self.current].temps.push(Slot { name, ty: ty.slot_type() });
+        self.push_temp(Slot { name, ty: ty.slot_type() });
         name
     }
 
@@ -327,7 +336,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     fn none_var(&mut self) -> Operand {
         if !self.none_var {
             self.none_var = true;
-            self.scopes[self.current].temps.push(Slot { name: *NONE_VAR, ty: None });
+            self.push_temp(Slot { name: *NONE_VAR, ty: None });
         }
         Operand::Var(*NONE_VAR)
     }
@@ -338,13 +347,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn declare(&mut self, local: LocalId) {
         let data = self.body.local(local);
-        if self.declared.insert(data.name) {
-            self.scopes[self.current].locals.push(Slot { name: data.name, ty: data.ty });
+        if self.declared.insert(data.name)
+            && let Some(scope) = self.scopes.get_mut(self.current)
+        {
+            scope.locals.push(Slot { name: data.name, ty: data.ty });
         }
     }
 
     fn flatten(&mut self, scope: usize, out: &mut Vec<Slot>) {
-        let s = std::mem::take(&mut self.scopes[scope]);
+        let Some(scope) = self.scopes.get_mut(scope) else { return };
+        let s = std::mem::take(scope);
         out.extend(s.temps);
         out.extend(s.locals);
         for child in s.children {
@@ -354,9 +366,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn block(&mut self, stmts: &[StmtId]) {
         let parent = self.current;
+        let id = self.scopes.len();
         self.scopes.push(Scope::default());
-        let id = self.scopes.len() - 1;
-        self.scopes[parent].children.push(id);
+        if let Some(scope) = self.scopes.get_mut(parent) {
+            scope.children.push(id);
+        }
         self.current = id;
         for &s in stmts {
             self.stmt(s);
@@ -399,8 +413,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 for (i, (cond, block)) in branches.iter().enumerate() {
                     self.set_line(body.expr_range(*cond));
                     let c = self.expr(*cond);
-                    let next =
-                        if i + 1 < count || else_branch.is_some() { self.label() } else { end };
+                    let next = if i.saturating_add(1) < count || else_branch.is_some() {
+                        self.label()
+                    } else {
+                        end
+                    };
                     self.jump(OpCode::JmpF, Some(c.op.clone()), next);
                     // Like the official compiler, condition temporaries are
                     // only recycled after the whole statement.
@@ -608,7 +625,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     // === Expressions ===
 
     fn ty(&self, id: ExprId) -> VTy {
-        self.types.types.get(id.0 as usize).map_or(VTy::Unknown, |&t| VTy::of(t))
+        self.types.types.get(to_usize(id.0)).map_or(VTy::Unknown, |&t| VTy::of(t))
     }
 
     fn expr(&mut self, id: ExprId) -> Val {
@@ -1030,18 +1047,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// order, defaults filled in and converted to the parameter types.
     fn args(&mut self, params: &[ParamSig], args: &[Arg]) -> Vec<Val> {
         let mut slots: Vec<Option<Val>> = vec![None; params.len()];
-        let mut positional = 0;
+        let mut positional = 0_usize;
         for a in args {
             let v = self.expr(a.value);
             let slot = match a.name {
                 Some(n) => params.iter().position(|p| p.name == n),
                 None => {
-                    positional += 1;
-                    Some(positional - 1)
+                    positional = positional.saturating_add(1);
+                    Some(positional.saturating_sub(1))
                 }
             };
-            match slot.filter(|&i| i < params.len()) {
-                Some(i) => slots[i] = Some(v),
+            match slot.and_then(|i| slots.get_mut(i)) {
+                Some(slot) => *slot = Some(v),
                 None => self.release(&v),
             }
         }

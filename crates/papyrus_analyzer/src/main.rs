@@ -62,7 +62,7 @@ fn main() -> anyhow::Result<()> {
         _ => None,
     };
     if let Some(command) = command {
-        std::process::exit(command(&args[1..]));
+        std::process::exit(command(args.get(1..).unwrap_or_default()));
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("papyrus_analyzer {}", env!("CARGO_PKG_VERSION"));

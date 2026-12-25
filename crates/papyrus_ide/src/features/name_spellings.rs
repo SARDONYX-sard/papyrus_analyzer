@@ -9,6 +9,7 @@ use papyrus_parser::{
     SyntaxKind, TextRange,
     ast::{self, AstNode},
 };
+use stdx::num::to_usize;
 
 use super::{decl_def, flag_def, overrides::is_overridable, with_sema};
 use crate::{
@@ -93,7 +94,7 @@ fn def_spelling(sema: &Sema<'_>, def: Def) -> Option<(NameKind, String)> {
     Some(match def {
         Def::Local { name, .. } => (NameKind::Variable, name.to_string()),
         Def::Param { file, member, param } => {
-            (NameKind::Variable, sema.member(file, member).params[param as usize].name.to_string())
+            (NameKind::Variable, sema.member(file, member).param(param).name.to_string())
         }
         Def::Member { file, index } => {
             let m = sema.member(file, index);
@@ -112,7 +113,7 @@ fn def_spelling(sema: &Sema<'_>, def: Def) -> Option<(NameKind, String)> {
             (kind, b.name().to_owned())
         }
         Def::Flag(table, i) => {
-            (NameKind::Flag, sema.ws.flag_table(table).defs.get(i as usize)?.name.to_string())
+            (NameKind::Flag, sema.ws.flag_table(table).defs.get(to_usize(i))?.name.to_string())
         }
         Def::LanguageFlag(_) => return None,
     })

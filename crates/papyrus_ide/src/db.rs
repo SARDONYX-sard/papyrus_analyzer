@@ -7,13 +7,14 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::SystemTime,
 };
 
 use papyrus_intern::{Name, Symbol};
 use papyrus_parser::{SyntaxError, SyntaxTree};
 use rustc_hash::FxHashMap;
+use stdx::num::{to_u8, to_u16, to_u32, to_usize};
 
 use crate::{LineIndex, ScriptIndex, flags::FlagTable};
 
@@ -216,16 +217,32 @@ impl Workspace {
 
     /// The data of a file.
     ///
-    /// # Panics
-    ///
-    /// Panics if the file was removed.
+    /// An id is of use as long as its file is known: a removed file is an empty one,
+    /// without path.
     pub fn file(&self, id: FileId) -> &FileData {
-        self.files[id.0 as usize].as_ref().expect("file was removed")
+        static REMOVED: LazyLock<FileData> = LazyLock::new(|| FileData {
+            path: PathBuf::new(),
+            index: Arc::default(),
+            open: None,
+            origin: Origin::Outside,
+            scope: None,
+            visible_in: 0,
+            disk: None,
+        });
+        self.files.get(to_usize(id.0)).and_then(Option::as_ref).unwrap_or(&REMOVED)
+    }
+
+    /// `None` if the file was removed.
+    fn file_mut(&mut self, id: FileId) -> Option<&mut FileData> {
+        self.files.get_mut(to_usize(id.0))?.as_mut()
     }
 
     /// Iterates over all files.
     pub fn files(&self) -> impl Iterator<Item = (FileId, &FileData)> {
-        self.files.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (FileId(i as u32), f)))
+        self.files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.as_ref().map(|f| (FileId(to_u32(i)), f)))
     }
 
     /// Iterates over the files opened in the editor.
@@ -241,7 +258,9 @@ impl Workspace {
 
     /// Sets where a file comes from, e.g. of a file opened before being indexed.
     pub fn set_origin(&mut self, id: FileId, origin: Origin) {
-        self.files[id.0 as usize].as_mut().expect("file was removed").origin = origin;
+        if let Some(file) = self.file_mut(id) {
+            file.origin = origin;
+        }
     }
 
     /// Number of known files.
@@ -254,7 +273,7 @@ impl Workspace {
     pub fn set_disk_index(&mut self, path: PathBuf, index: ScriptIndex, origin: Origin) -> FileId {
         match self.file_id(&path) {
             Some(id) => {
-                let file = self.files[id.0 as usize].as_mut().expect("file was removed");
+                let Some(file) = self.file_mut(id) else { return id };
                 file.origin = file.origin.min(origin);
                 // The file changed on disk: a kept text is stale.
                 file.disk = None;
@@ -288,8 +307,9 @@ impl Workspace {
         origin: Origin,
     ) -> FileId {
         let id = self.set_disk_index(path, index, origin);
-        let file = self.files[id.0 as usize].as_mut().expect("file was removed");
-        file.disk = Some(doc);
+        if let Some(file) = self.file_mut(id) {
+            file.disk = Some(doc);
+        }
         id
     }
 
@@ -298,7 +318,7 @@ impl Workspace {
         let (doc, index) = OpenDoc::new(text, version);
         match self.file_id(&path) {
             Some(id) => {
-                let file = self.files[id.0 as usize].as_mut().expect("file was removed");
+                let Some(file) = self.file_mut(id) else { return id };
                 file.open = Some(doc);
                 let old = std::mem::replace(&mut file.index, Arc::new(index));
                 self.reindex_script(id, old.name);
@@ -323,7 +343,7 @@ impl Workspace {
         match crate::read_file(&path) {
             Some(text) => {
                 let index = crate::index_text(&text);
-                let file = self.files[id.0 as usize].as_mut().expect("file was removed");
+                let Some(file) = self.file_mut(id) else { return };
                 file.open = None;
                 file.disk = None;
                 let old = std::mem::replace(&mut file.index, Arc::new(index));
@@ -335,7 +355,7 @@ impl Workspace {
 
     /// Forgets a file.
     pub fn remove(&mut self, id: FileId) {
-        let Some(file) = self.files[id.0 as usize].take() else { return };
+        let Some(file) = self.files.get_mut(to_usize(id.0)).and_then(Option::take) else { return };
         self.by_path.remove(&path_key(&file.path));
         if let Some(name) = file.index.name
             && let Some(ids) = self.by_script.get_mut(&name.key())
@@ -375,7 +395,7 @@ impl Workspace {
         let same =
             |t: &&FlagTable| t.path.as_deref().is_some_and(|p| path_key(p) == path_key(path));
         if let Some(i) = self.flag_tables.iter().position(|t| same(&t)) {
-            return i as u16;
+            return to_u16(i);
         }
         let table = match old.iter().find(same) {
             Some(table) => table.clone(),
@@ -385,8 +405,9 @@ impl Workspace {
                 None => return 0,
             },
         };
+        let i = to_u16(self.flag_tables.len());
         self.flag_tables.push(table);
-        (self.flag_tables.len() - 1) as u16
+        i
     }
 
     /// Sets the test directories, whose files see the [`Origin::Builtin`]
@@ -423,7 +444,7 @@ impl Workspace {
                     .filter(|d| key.starts_with(d.as_str()))
                     .map(String::len)
                     .max()?;
-                Some((depth, i as u8))
+                Some((depth, to_u8(i)))
             })
             .max_by_key(|(depth, _)| *depth)
             .map(|(_, i)| i);
@@ -435,7 +456,7 @@ impl Workspace {
 
     fn insert(&mut self, mut data: FileData) -> FileId {
         (data.scope, data.visible_in) = self.scoping(&data.path);
-        let id = FileId(self.files.len() as u32);
+        let id = FileId(to_u32(self.files.len()));
         self.by_path.insert(path_key(&data.path), id);
         if let Some(name) = data.index.name {
             self.by_script.entry(name.key()).or_default().push(id);
@@ -536,7 +557,7 @@ impl Workspace {
     /// The user flags (`Hidden`, `Conditional`, ...) of the scripts of no scope
     /// with a flags file.
     pub fn flags(&self) -> &FlagTable {
-        &self.flag_tables[0]
+        self.flag_table(0)
     }
 
     /// The flags seen by the script of `file`.
@@ -547,50 +568,57 @@ impl Workspace {
     /// The index of the flags seen by the script of `file`.
     pub fn flag_table_of(&self, file: FileId) -> u16 {
         let scope = self.file(file).scope;
-        scope.and_then(|s| self.scopes.get(s as usize)).map_or(0, |s| s.flags)
+        scope.and_then(|s| self.scopes.get(to_usize(s))).map_or(0, |s| s.flags)
     }
 
     /// The flags of an index of [`Workspace::flag_table_of`].
     pub fn flag_table(&self, table: u16) -> &FlagTable {
-        self.flag_tables.get(table as usize).unwrap_or(&self.flag_tables[0])
+        static NONE: LazyLock<FlagTable> = LazyLock::new(FlagTable::default);
+        self.flag_tables.get(to_usize(table)).or(self.flag_tables.first()).unwrap_or(&NONE)
     }
 
     /// Every flags file in use.
     pub fn flag_tables(&self) -> impl Iterator<Item = (u16, &FlagTable)> {
-        self.flag_tables.iter().enumerate().map(|(i, t)| (i as u16, t))
+        self.flag_tables.iter().enumerate().map(|(i, t)| (to_u16(i), t))
     }
 
     /// The index of the flags of the file `path`.
     pub fn flag_table_at(&self, path: &Path) -> Option<u16> {
         let same = |t: &FlagTable| t.path.as_deref().is_some_and(|p| path_key(p) == path_key(path));
-        self.flag_tables.iter().position(same).map(|i| i as u16)
+        self.flag_tables.iter().position(same).map(to_u16)
     }
 
     /// Sets the flags file of the scripts of no scope with one, read from disk.
     /// Ignored while it is open in the editor, unless `path` is another file.
     pub fn set_flags_file(&mut self, path: PathBuf, text: Arc<str>) {
-        let current = &self.flag_tables[0];
+        let current = self.flags();
         if current.open && current.path.as_deref().is_some_and(|p| path_key(p) == path_key(&path)) {
             return;
         }
-        self.flag_tables[0] = FlagTable::parse(Some(path), text);
+        self.set_flag_table(0, FlagTable::parse(Some(path), text));
     }
 
     /// Sets the editor contents of the flags file `path`: of the tables reading
     /// it, or the first one.
     pub fn set_flags_open(&mut self, path: PathBuf, text: Arc<str>) {
-        let table = self.flag_table_at(&path).map_or(0, usize::from);
-        self.flag_tables[table] = FlagTable::parse(Some(path), text);
-        self.flag_tables[table].open = true;
+        let table = self.flag_table_at(&path).unwrap_or(0);
+        self.set_flag_table(table, FlagTable { open: true, ..FlagTable::parse(Some(path), text) });
+    }
+
+    fn set_flag_table(&mut self, table: u16, flags: FlagTable) {
+        if let Some(slot) = self.flag_tables.get_mut(to_usize(table)) {
+            *slot = flags;
+        }
     }
 
     /// The flags file `path` is closed or changed: re-reads it from disk.
     pub fn reload_flags(&mut self, path: &Path) {
         let Some(table) = self.flag_table_at(path) else { return };
-        self.flag_tables[table as usize] = match crate::read_file(path) {
+        let flags = match crate::read_file(path) {
             Some(text) => FlagTable::parse(Some(path.to_path_buf()), Arc::from(text)),
             None => FlagTable::default(),
         };
+        self.set_flag_table(table, flags);
     }
 
     /// Returns `true` if `path` is a flags file in use.

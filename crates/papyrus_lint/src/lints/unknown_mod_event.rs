@@ -78,8 +78,9 @@ fn is_typo(a: &str, b: &str) -> bool {
     }
     let (x, y) = (a.as_bytes(), b.as_bytes());
     let swapped = x.len() == y.len() && {
-        let wrong: Vec<usize> = (0..x.len()).filter(|&i| x[i] != y[i]).collect();
-        matches!(wrong[..], [i, j] if j == i + 1 && x[i] == y[j] && x[j] == y[i])
+        let wrong: Vec<_> = (x.iter().zip(y).enumerate()).filter(|(_, (x, y))| x != y).collect();
+        matches!(wrong[..], [(i, (xi, yi)), (j, (xj, yj))]
+            if j == i.saturating_add(1) && xi == yj && xj == yi)
     };
     swapped || stdx::edit_distance(&a, &b) == 1
 }

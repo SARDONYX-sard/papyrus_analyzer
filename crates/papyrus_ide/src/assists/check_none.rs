@@ -22,6 +22,8 @@
 //! with the lints allowed too, where the hover shows the value may be `None`.
 
 use papyrus_parser::{SyntaxKind, SyntaxNode, TextRange, TextSize};
+use stdx::num::to_u32;
+use stdx::text::{indent, line_start};
 
 use super::{Assist, AssistCtx, AssistKind, TextEdit};
 use crate::{
@@ -74,7 +76,7 @@ fn check_local(
         .filter(|t| t.kind() == SyntaxKind::IDENT)?;
     let range = tok.text_range();
     let i = body.exprs.iter().position(|(e, r)| matches!(e, Expr::Local(_)) && *r == range)?;
-    let Some(Nullness::MaybeNone(source)) = flow.uses.get(&ExprId(i as u32)) else { return None };
+    let Some(Nullness::MaybeNone(source)) = flow.uses.get(&ExprId(to_u32(i))) else { return None };
     let stmt = statement(tok.parent()?)?;
     let name = &ctx.sema.text[range];
     let stmt_text = &ctx.sema.text[stmt.trimmed_range()];
@@ -121,14 +123,14 @@ fn bind(
     let (start, end) = (usize::from(u.range.start()), usize::from(u.range.end()));
     if text[..start].ends_with('(') && text[end..].starts_with(')') {
         replaced = TextRange::new(
-            replaced.start() - TextSize::of('('),
-            replaced.end() + TextSize::of(')'),
+            replaced.start().checked_sub(TextSize::of('('))?,
+            replaced.end().checked_add(TextSize::of(')'))?,
         );
     }
     let stmt = statement(ctx.sema.root.covering_node(u.range))?;
     let stmt_range = stmt.trimmed_range();
     let name = fresh_name(body, &format!("ak{ty}"));
-    let rel = |o: TextSize| usize::from(o - stmt_range.start());
+    let rel = |o: TextSize| usize::from(o).saturating_sub(usize::from(stmt_range.start()));
     let mut stmt_text = text[stmt_range].to_owned();
     stmt_text.replace_range(rel(replaced.start())..rel(replaced.end()), &name);
     let decl = format!("{ty} {name} = {value}");
@@ -156,7 +158,8 @@ fn fresh_name(body: &Body, name: &str) -> String {
     if !taken(name) {
         return name.to_owned();
     }
-    (2..).map(|i| format!("{name}{i}")).find(|n| !taken(n)).expect("a free name")
+    let mut numbered = (2..=u32::MAX).map(|i| format!("{name}{i}"));
+    numbered.find(|n| !taken(n)).unwrap_or_else(|| name.to_owned())
 }
 
 /// Replaces `stmt` by `decl` (if any), then `If name`, `stmt_text` one level
@@ -170,9 +173,8 @@ fn wrap(
 ) -> TextEdit {
     let range = stmt.trimmed_range();
     let text = ctx.sema.text;
-    let line_start = text[..usize::from(range.start())].rfind('\n').map_or(0, |i| i + 1);
-    let indent = &text[line_start..usize::from(range.start())];
-    let indent = &indent[..indent.len() - indent.trim_start().len()];
+    let line_start = line_start(text, usize::from(range.start()));
+    let indent = indent(&text[line_start..usize::from(range.start())]);
     let unit = if indent.starts_with('\t') { "\t" } else { "    " };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let inner = stmt_text.replace(newline, &format!("{newline}{unit}"));

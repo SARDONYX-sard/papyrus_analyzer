@@ -5,13 +5,18 @@
 //! syntax tree alive. All names are [`Name`]s, so a fully indexed workspace of
 //! thousands of scripts stays small.
 
-use std::fmt::{self, Write as _};
+use std::{
+    fmt::{self, Write as _},
+    sync::LazyLock,
+};
 
 use papyrus_intern::{Name, Symbol};
 use papyrus_parser::{
     SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
     ast::{self, AstNode},
 };
+use stdx::num::to_usize;
+use stdx::text::indent;
 
 /// A primitive or object base type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -265,6 +270,13 @@ impl Member {
         out
     }
 
+    /// The parameter `i`; one without name if there is none.
+    pub fn param(&self, i: u32) -> &ParamInfo {
+        static NONE: LazyLock<ParamInfo> =
+            LazyLock::new(|| ParamInfo { ty: None, name: Name::new(""), default: None });
+        self.params.get(to_usize(i)).unwrap_or(&NONE)
+    }
+
     /// Returns `true` for callable members.
     pub fn is_callable(&self) -> bool {
         matches!(self.kind, MemberKind::Function | MemberKind::Event)
@@ -352,6 +364,26 @@ impl ScriptIndex {
     /// reading them.
     pub fn mentions(&self, name: Name) -> bool {
         self.words.binary_search(&name.key()).is_ok()
+    }
+
+    /// The member `i` of [`ScriptIndex::members`]; one without name if there is
+    /// none.
+    pub fn member(&self, i: u32) -> &Member {
+        static NONE: LazyLock<Member> = LazyLock::new(|| Member {
+            kind: MemberKind::Variable,
+            name: Name::new(""),
+            name_range: TextRange::default(),
+            full_range: TextRange::default(),
+            ty: None,
+            params: Box::default(),
+            flags: Flags::default(),
+            user_flags: Box::default(),
+            default: None,
+            state: None,
+            property: None,
+            docs: Box::default(),
+        });
+        self.members.get(to_usize(i)).unwrap_or(&NONE)
     }
 
     /// Script name as written, or an empty string.
@@ -569,13 +601,13 @@ pub fn doc_ranges(node: SyntaxNode<'_>) -> Vec<TextRange> {
     let Some(first) = node.first_token() else { return out };
 
     // Leading comments.
-    let mut newlines = 0;
+    let mut newlines = 0_usize;
     let mut cur = first.prev_token();
     while let Some(tok) = cur {
         match tok.kind() {
             SyntaxKind::WHITESPACE => {}
             SyntaxKind::NEWLINE => {
-                newlines += 1;
+                newlines = newlines.saturating_add(1);
                 if newlines > 1 {
                     break;
                 }
@@ -677,7 +709,7 @@ pub fn doc_comment_lines(text: &str, ranges: &[TextRange]) -> Vec<(usize, String
             .iter()
             .skip(1)
             .filter(|l| !l.trim().is_empty())
-            .map(|l| l.len() - l.trim_start().len())
+            .map(|l| indent(l).len())
             .min()
             .unwrap_or(0);
         for (i, line) in lines.iter().enumerate() {
@@ -689,13 +721,13 @@ pub fn doc_comment_lines(text: &str, ranges: &[TextRange]) -> Vec<(usize, String
             if i == 0 && line.is_empty() {
                 continue;
             }
-            out.push((first_line + i, line.to_owned()));
+            out.push((first_line.saturating_add(i), line.to_owned()));
         }
         out.push((first_line, String::new()));
     }
     // Like `trim`: no blank lines around.
     let first = out.iter().position(|(_, l)| !l.is_empty()).unwrap_or(out.len());
-    let last = out.iter().rposition(|(_, l)| !l.is_empty()).map_or(first, |i| i + 1);
+    let last = out.iter().rposition(|(_, l)| !l.is_empty()).map_or(first, |i| i.saturating_add(1));
     out.truncate(last);
     out.drain(..first);
     out
@@ -719,7 +751,7 @@ pub fn hide_test_lines(markdown: &str) -> String {
                 .is_some_and(|l| l.trim().eq_ignore_ascii_case("papyrus"))
             {
                 in_papyrus = true;
-                let indent = &line[..line.len() - trimmed.len()];
+                let indent = indent(line);
                 out.push(format!("{indent}```papyrus"));
             } else {
                 in_other = true;

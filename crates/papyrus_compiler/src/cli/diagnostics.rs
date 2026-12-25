@@ -53,7 +53,7 @@ pub(super) fn render(
 pub(super) fn render_official(path: &Path, text: &str, d: &Diagnostic) -> String {
     let start = usize::from(d.range.start()).min(text.len());
     let before = &text[..text.floor_char_boundary(start)];
-    let line = before.matches('\n').count() + 1;
-    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    let line = before.matches('\n').count().saturating_add(1);
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()).saturating_add(1);
     format!("{}({line},{col}): {}", path.display(), d.message)
 }

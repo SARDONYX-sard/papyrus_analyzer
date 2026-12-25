@@ -185,7 +185,7 @@ pub fn workspace_symbols(ws: &Workspace, query: &str, limit: usize) -> Vec<Works
             }
             if let Some(score) = fuzzy_score(m.name.as_str(), &query) {
                 scored.push((
-                    score + 1,
+                    score.saturating_add(1),
                     WorkspaceSymbol {
                         name: m.name.to_string(),
                         kind: m.kind.into(),

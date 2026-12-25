@@ -31,6 +31,7 @@ mod log;
 
 use papyrus_ide::{Diagnostic, FileId, Severity, Workspace, sema::FileSource};
 use papyrus_pex::PexFile;
+use stdx::num::to_i64;
 
 /// Options of [`compile`].
 #[derive(Clone, Debug)]
@@ -104,7 +105,7 @@ pub fn compile(
         modified: options.header.source_time.unwrap_or_else(|| {
             ws.modified(file)
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64)
+                .map_or(0, |d| to_i64(d.as_secs()))
         }),
     };
     let pex = assemble::assemble(sema, bodies, &info, options);

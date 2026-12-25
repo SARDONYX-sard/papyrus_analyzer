@@ -36,6 +36,7 @@ use std::rc::Rc;
 
 use papyrus_pex::pex::OpCode;
 use rustc_hash::FxHashMap;
+use stdx::num::{to_i32, to_i64, to_u32, to_usize};
 
 use crate::script::{Func, Operand, key};
 pub use crate::{
@@ -317,18 +318,27 @@ impl Vm {
             types,
             state: state.unwrap_or_default(),
         });
-        Ok(ObjId(self.objects.len() - 1))
+        Ok(ObjId(self.objects.len().saturating_sub(1)))
     }
 
     /// The script of an object, as declared.
     pub fn script_of(&mut self, obj: ObjId) -> String {
-        let k = self.objects[obj.0].script.clone();
+        let k = self.object(obj).map(|o| o.script.clone()).unwrap_or_default();
         self.script(&k).map_or(k, |s| s.name.clone())
     }
 
     /// The current state of an object.
     pub fn state_of(&self, obj: ObjId) -> &str {
-        &self.objects[obj.0].state
+        self.object(obj).map_or("", |o| &o.state)
+    }
+
+    fn object(&self, obj: ObjId) -> Option<&Instance> {
+        self.objects.get(obj.0)
+    }
+
+    /// The script of an object, lowercase, and its current state.
+    fn script_and_state(&self, obj: ObjId) -> (String, String) {
+        self.object(obj).map(|o| (o.script.clone(), o.state.clone())).unwrap_or_default()
     }
 
     /// Follows the runs with `debugger`.
@@ -345,7 +355,7 @@ impl Vm {
     /// properties and variables as declared, for debuggers. Scripts are
     /// taken from the cache: the ones of objects are loaded.
     pub fn fields(&self, obj: ObjId) -> (String, Vec<(String, Value)>) {
-        let object = &self.objects[obj.0];
+        let Some(object) = self.object(obj) else { return Default::default() };
         let mut chain = Vec::new();
         let mut next = Some(object.script.clone());
         while let Some(name) = next.take() {
@@ -382,7 +392,7 @@ impl Vm {
         match value {
             Value::Object(obj) => {
                 let (script, _) = self.fields(*obj);
-                format!("[{script} < ({:08X})>]", 0xFF00_0000 | obj.0 as u32)
+                format!("[{script} < ({:08X})>]", 0xFF00_0000 | to_u32(obj.0))
             }
             other => other.to_string(),
         }
@@ -406,14 +416,16 @@ impl Vm {
             return Ok(());
         }
         let line = func.lines.get(pc).copied();
-        let calls = matches!(
-            func.code[pc].op,
-            OpCode::CallMethod
-                | OpCode::CallParent
-                | OpCode::CallStatic
-                | OpCode::PropGet
-                | OpCode::PropSet
-        );
+        let calls = func.code.get(pc).is_some_and(|inst| {
+            matches!(
+                inst.op,
+                OpCode::CallMethod
+                    | OpCode::CallParent
+                    | OpCode::CallStatic
+                    | OpCode::PropGet
+                    | OpCode::PropSet
+            )
+        });
         let Some(top) = self.stack.last_mut() else { return Ok(()) };
         let new_line = line.is_some() && line != top.line;
         if !new_line && !calls {
@@ -456,8 +468,7 @@ impl Vm {
 
     /// Calls the function or event `name` of `obj`.
     pub fn call(&mut self, obj: ObjId, name: &str, args: &[Value]) -> Result<Value, VmError> {
-        let script = self.objects[obj.0].script.clone();
-        let state = self.objects[obj.0].state.clone();
+        let (script, state) = self.script_and_state(obj);
         let (func, defined) = self
             .resolve(&script, &state, &key(name))
             .ok_or_else(|| VmError::UnknownFunction(name.to_owned()))?;
@@ -480,8 +491,7 @@ impl Vm {
     /// Sends the event `name` to `obj`: calls it when its script (or a
     /// parent) defines it, else does nothing, like the game.
     pub fn send_event(&mut self, obj: ObjId, name: &str, args: &[Value]) -> Result<(), VmError> {
-        let script = self.objects[obj.0].script.clone();
-        let state = self.objects[obj.0].state.clone();
+        let (script, state) = self.script_and_state(obj);
         match self.resolve(&script, &state, &key(name)) {
             Some((func, defined)) => self.invoke(func, Some(obj), &defined, args).map(drop),
             None => Ok(()),
@@ -578,15 +588,13 @@ impl Vm {
     pub fn advance(&mut self, seconds: f32) -> Result<(), VmError> {
         let end = self.clock + seconds.max(0.0);
         loop {
-            let next = (self.timers.iter().enumerate())
+            let next = (self.timers.iter_mut().enumerate())
                 .filter(|(_, t)| t.due <= end)
-                .min_by(|(_, a), (_, b)| a.due.total_cmp(&b.due))
-                .map(|(i, _)| i);
-            let Some(i) = next else { break };
-            let (obj, game_time, due) =
-                (self.timers[i].obj, self.timers[i].game_time, self.timers[i].due);
-            match self.timers[i].every {
-                Some(every) => self.timers[i].due += every,
+                .min_by(|(_, a), (_, b)| a.due.total_cmp(&b.due));
+            let Some((i, timer)) = next else { break };
+            let (obj, game_time, due) = (timer.obj, timer.game_time, timer.due);
+            match timer.every {
+                Some(every) => timer.due += every,
                 None => drop(self.timers.remove(i)),
             }
             self.clock = self.clock.max(due);
@@ -642,9 +650,9 @@ impl Vm {
                 locals: Vm::locals_of(&func, &frame),
             });
         }
-        self.depth += 1;
+        self.depth = self.depth.saturating_add(1);
         let result = self.run(&func, &mut frame);
-        self.depth -= 1;
+        self.depth = self.depth.saturating_sub(1);
         if traced {
             self.stack.pop();
         }
@@ -673,14 +681,13 @@ impl Vm {
             implemented: mock.is_some() || native.is_some(),
         });
         if let Some((obj, function)) = mock {
-            let mock_script = self.objects[obj.0].script.clone();
-            let state = self.objects[obj.0].state.clone();
+            let (mock_script, state) = self.script_and_state(obj);
             let Some((f, defined)) = self.resolve(&mock_script, &state, &key(&function)) else {
                 return Err(VmError::UnknownFunction(function));
             };
             // One more parameter than the native: the object it is called on.
             let mut mock_args = args.to_vec();
-            if f.params.len() == args.len() + 1 {
+            if f.params.len() == args.len().saturating_add(1) {
                 mock_args.insert(0, this.map_or(Value::None, Value::Object));
             }
             self.mocking.insert(native_key.clone());
@@ -698,8 +705,8 @@ impl Vm {
         }
     }
 
-    /// Runs the function unction of obj instead of the native
-    /// script.name ("Game.GetPlayer"), until [Vm::clear_mocks]. With one
+    /// Runs the function `function` of `obj` instead of the native
+    /// `script.name` (`"Game.GetPlayer"`), until [`Vm::clear_mocks`]. With one
     /// more parameter than the native, the first one is the object the native
     /// is called on.
     pub fn mock(&mut self, native: &str, obj: ObjId, function: &str) {
@@ -717,12 +724,12 @@ impl Vm {
             if self.step_limit == 0 {
                 return Err(VmError::StepLimit);
             }
-            self.step_limit -= 1;
+            self.step_limit = self.step_limit.saturating_sub(1);
             self.trace(func, frame, pc)?;
             let errors_before = self.errors.len();
             let a = &inst.args;
-            let arg = |vm: &Vm, frame: &Frame, i: usize| vm.read(frame, &a[i]);
-            let mut next = pc + 1;
+            let arg = |vm: &Vm, frame: &Frame, i: usize| vm.read(frame, operand(a, i));
+            let mut next = pc.saturating_add(1);
             match inst.op {
                 OpCode::Nop => {}
                 OpCode::IAdd | OpCode::ISub | OpCode::IMul | OpCode::IDiv | OpCode::IMod => {
@@ -735,10 +742,11 @@ impl Vm {
                             self.errors.push("Divide by zero".to_owned());
                             0
                         }
-                        OpCode::IDiv => x.wrapping_div(y),
-                        _ => x.wrapping_rem(y),
+                        // `i32::MIN / -1` wraps.
+                        OpCode::IDiv => x.checked_div(y).unwrap_or(x),
+                        _ => x.checked_rem(y).unwrap_or(0),
                     };
-                    self.write(frame, &a[0], Value::Int(v));
+                    self.write(frame, operand(a, 0), Value::Int(v));
                 }
                 OpCode::FAdd | OpCode::FSub | OpCode::FMul | OpCode::FDiv => {
                     let (x, y) = (arg(self, frame, 1).as_float(), arg(self, frame, 2).as_float());
@@ -748,29 +756,29 @@ impl Vm {
                         OpCode::FMul => x * y,
                         _ => x / y,
                     };
-                    self.write(frame, &a[0], Value::Float(v));
+                    self.write(frame, operand(a, 0), Value::Float(v));
                 }
                 OpCode::Not => {
                     let v = !arg(self, frame, 1).truthy();
-                    self.write(frame, &a[0], Value::Bool(v));
+                    self.write(frame, operand(a, 0), Value::Bool(v));
                 }
                 OpCode::INeg => {
                     let v = arg(self, frame, 1).as_int().wrapping_neg();
-                    self.write(frame, &a[0], Value::Int(v));
+                    self.write(frame, operand(a, 0), Value::Int(v));
                 }
                 OpCode::FNeg => {
                     let v = -arg(self, frame, 1).as_float();
-                    self.write(frame, &a[0], Value::Float(v));
+                    self.write(frame, operand(a, 0), Value::Float(v));
                 }
                 OpCode::Assign => {
                     let v = arg(self, frame, 1);
-                    self.write(frame, &a[0], v);
+                    self.write(frame, operand(a, 0), v);
                 }
                 OpCode::Cast => {
                     let v = arg(self, frame, 1);
-                    let ty = self.type_of(frame, &a[0]);
+                    let ty = self.type_of(frame, operand(a, 0));
                     let v = cast(self, v, &ty);
-                    self.write(frame, &a[0], v);
+                    self.write(frame, operand(a, 0), v);
                 }
                 OpCode::CmpEq | OpCode::CmpLt | OpCode::CmpLe | OpCode::CmpGt | OpCode::CmpGe => {
                     let (x, y) = (arg(self, frame, 1), arg(self, frame, 2));
@@ -782,22 +790,21 @@ impl Vm {
                         OpCode::CmpGt => x.compare(&y) == Greater,
                         _ => x.compare(&y) != Less,
                     };
-                    self.write(frame, &a[0], Value::Bool(v));
+                    self.write(frame, operand(a, 0), Value::Bool(v));
                 }
-                OpCode::Jmp => next = jump(pc, &a[0]),
+                OpCode::Jmp => next = jump(pc, operand(a, 0)),
                 OpCode::JmpT | OpCode::JmpF => {
                     if arg(self, frame, 0).truthy() == (inst.op == OpCode::JmpT) {
-                        next = jump(pc, &a[1]);
+                        next = jump(pc, operand(a, 1));
                     }
                 }
                 OpCode::CallMethod => {
-                    let name = operand_name(&a[0]);
+                    let name = operand_name(operand(a, 0));
                     let receiver = arg(self, frame, 1);
-                    let args: Vec<Value> = a[4..].iter().map(|o| self.read(frame, o)).collect();
+                    let args: Vec<Value> = a.iter().skip(4).map(|o| self.read(frame, o)).collect();
                     let v = match receiver {
                         Value::Object(obj) => {
-                            let script = self.objects[obj.0].script.clone();
-                            let state = self.objects[obj.0].state.clone();
+                            let (script, state) = self.script_and_state(obj);
                             match self.resolve(&script, &state, &name) {
                                 Some((f, defined)) => self.invoke(f, Some(obj), &defined, &args)?,
                                 // `GotoState` sends these whether the script
@@ -817,24 +824,23 @@ impl Vm {
                             Value::None
                         }
                     };
-                    self.write(frame, &a[2], v);
+                    self.write(frame, operand(a, 2), v);
                 }
                 OpCode::CallParent => {
-                    let name = operand_name(&a[0]);
-                    let args: Vec<Value> = a[3..].iter().map(|o| self.read(frame, o)).collect();
+                    let name = operand_name(operand(a, 0));
+                    let args: Vec<Value> = a.iter().skip(3).map(|o| self.read(frame, o)).collect();
                     let parent = self.script(&frame.script).and_then(|s| s.parent.clone());
-                    let state =
-                        frame.this.map(|o| self.objects[o.0].state.clone()).unwrap_or_default();
+                    let state = frame.this.map_or("", |o| self.state_of(o)).to_owned();
                     let v = match parent.and_then(|p| self.resolve(&p, &state, &name)) {
                         Some((f, defined)) => self.invoke(f, frame.this, &defined, &args)?,
                         None => Value::None,
                     };
-                    self.write(frame, &a[1], v);
+                    self.write(frame, operand(a, 1), v);
                 }
                 OpCode::CallStatic => {
-                    let script = operand_name(&a[0]);
-                    let name = operand_name(&a[1]);
-                    let args: Vec<Value> = a[4..].iter().map(|o| self.read(frame, o)).collect();
+                    let script = operand_name(operand(a, 0));
+                    let name = operand_name(operand(a, 1));
+                    let args: Vec<Value> = a.iter().skip(4).map(|o| self.read(frame, o)).collect();
                     let v = match self.resolve(&script, "", &name) {
                         Some((f, defined)) => self.invoke(f, None, &defined, &args)?,
                         None => {
@@ -842,7 +848,7 @@ impl Vm {
                             Value::None
                         }
                     };
-                    self.write(frame, &a[2], v);
+                    self.write(frame, operand(a, 2), v);
                 }
                 OpCode::Ret => {
                     let v = a.first().map(|o| self.read(frame, o)).unwrap_or_default();
@@ -854,10 +860,10 @@ impl Vm {
                 OpCode::StrCat => {
                     let (x, y) = (arg(self, frame, 1), arg(self, frame, 2));
                     let v = format!("{}{}", self.text(&x), self.text(&y));
-                    self.write(frame, &a[0], Value::Str(Rc::from(v)));
+                    self.write(frame, operand(a, 0), Value::Str(Rc::from(v)));
                 }
                 OpCode::PropGet => {
-                    let name = operand_name(&a[0]);
+                    let name = operand_name(operand(a, 0));
                     let v = match arg(self, frame, 1) {
                         Value::Object(obj) => self.get_property(obj, &name)?,
                         _ => {
@@ -865,10 +871,10 @@ impl Vm {
                             Value::None
                         }
                     };
-                    self.write(frame, &a[2], v);
+                    self.write(frame, operand(a, 2), v);
                 }
                 OpCode::PropSet => {
-                    let name = operand_name(&a[0]);
+                    let name = operand_name(operand(a, 0));
                     let value = arg(self, frame, 2);
                     match arg(self, frame, 1) {
                         Value::Object(obj) => self.set_property(obj, &name, value)?,
@@ -876,18 +882,22 @@ impl Vm {
                     }
                 }
                 OpCode::ArrayCreate => {
-                    let ty = self.type_of(frame, &a[0]);
+                    let ty = self.type_of(frame, operand(a, 0));
                     let elem = ty.strip_suffix("[]").unwrap_or(&ty).to_owned();
-                    let size = arg(self, frame, 1).as_int().clamp(0, 128) as usize;
+                    let size = to_usize(arg(self, frame, 1).as_int().clamp(0, 128));
                     let array = vec![Value::default_of(&elem); size];
-                    self.write(frame, &a[0], Value::Array(Rc::new(std::cell::RefCell::new(array))));
+                    self.write(
+                        frame,
+                        operand(a, 0),
+                        Value::Array(Rc::new(std::cell::RefCell::new(array))),
+                    );
                 }
                 OpCode::ArrayLength => {
                     let len = match arg(self, frame, 1) {
-                        Value::Array(a) => a.borrow().len() as i32,
+                        Value::Array(a) => to_i32(a.borrow().len()),
                         _ => 0,
                     };
-                    self.write(frame, &a[0], Value::Int(len));
+                    self.write(frame, operand(a, 0), Value::Int(len));
                 }
                 OpCode::ArrayGetElement => {
                     let index = arg(self, frame, 2).as_int();
@@ -899,7 +909,7 @@ impl Vm {
                                 None => {
                                     self.errors.push(format!(
                                         "Array index {index} is out of range (0-{})",
-                                        arr.len() as i32 - 1
+                                        to_i32(arr.len()).saturating_sub(1)
                                     ));
                                     Value::None
                                 }
@@ -907,7 +917,7 @@ impl Vm {
                         }
                         _ => Value::None,
                     };
-                    self.write(frame, &a[0], v);
+                    self.write(frame, operand(a, 0), v);
                 }
                 OpCode::ArraySetElement => {
                     let index = arg(self, frame, 1).as_int();
@@ -915,11 +925,11 @@ impl Vm {
                     if let Value::Array(arr) = arg(self, frame, 0) {
                         let mut arr = arr.borrow_mut();
                         let len = arr.len();
-                        match usize::try_from(index).ok().filter(|&i| i < len) {
-                            Some(i) => arr[i] = value,
+                        match usize::try_from(index).ok().and_then(|i| arr.get_mut(i)) {
+                            Some(slot) => *slot = value,
                             None => self.errors.push(format!(
                                 "Array index {index} is out of range (0-{})",
-                                len as i32 - 1
+                                to_i32(len).saturating_sub(1)
                             )),
                         }
                     }
@@ -930,18 +940,23 @@ impl Vm {
                     let found = match arg(self, frame, 0) {
                         Value::Array(arr) => {
                             let arr = arr.borrow();
-                            let len = arr.len() as i32;
-                            let at = |i: i32| arr[i as usize].loose_eq(&value);
+                            let len = to_i32(arr.len());
+                            let at =
+                                |i: i32| arr.get(to_usize(i)).is_some_and(|v| v.loose_eq(&value));
                             if inst.op == OpCode::ArrayFindElement {
                                 (start.max(0)..len).find(|&i| at(i))
                             } else {
-                                let from = if start < 0 { len - 1 } else { start.min(len - 1) };
+                                let from = if start < 0 {
+                                    len.saturating_sub(1)
+                                } else {
+                                    start.min(len.saturating_sub(1))
+                                };
                                 (0..=from).rev().find(|&i| at(i))
                             }
                         }
                         _ => None,
                     };
-                    self.write(frame, &a[1], Value::Int(found.unwrap_or(-1)));
+                    self.write(frame, operand(a, 1), Value::Int(found.unwrap_or(-1)));
                 }
             }
             if self.errors.len() > errors_before.max(self.error_sites.len()) {
@@ -953,11 +968,13 @@ impl Vm {
     }
 
     fn get_property(&mut self, obj: ObjId, name: &str) -> Result<Value, VmError> {
-        let script = self.objects[obj.0].script.clone();
+        let (script, _) = self.script_and_state(obj);
         for s in self.chain(&script) {
             let Some(p) = s.properties.get(name) else { continue };
             if let Some(var) = &p.auto_var {
-                return Ok(self.objects[obj.0].vars.get(var).cloned().unwrap_or_default());
+                return Ok(
+                    (self.object(obj).and_then(|o| o.vars.get(var).cloned())).unwrap_or_default()
+                );
             }
             if let Some(get) = p.getter.clone() {
                 return self.invoke(get, Some(obj), &key(&s.name), &[]);
@@ -968,11 +985,13 @@ impl Vm {
     }
 
     fn set_property(&mut self, obj: ObjId, name: &str, value: Value) -> Result<(), VmError> {
-        let script = self.objects[obj.0].script.clone();
+        let (script, _) = self.script_and_state(obj);
         for s in self.chain(&script) {
             let Some(p) = s.properties.get(name) else { continue };
             if let Some(var) = &p.auto_var {
-                self.objects[obj.0].vars.insert(var.clone(), value);
+                if let Some(object) = self.objects.get_mut(obj.0) {
+                    object.vars.insert(var.clone(), value);
+                }
                 return Ok(());
             }
             if let Some(set) = p.setter.clone() {
@@ -989,7 +1008,7 @@ impl Vm {
         if let Some(v) = frame.locals.get(name) {
             return v.clone();
         }
-        let this = frame.this.map(|o| &self.objects[o.0]);
+        let this = frame.this.and_then(|o| self.object(o));
         match name.as_str() {
             "self" => frame.this.map_or(Value::None, Value::Object),
             "::state" => this.map_or(Value::None, |o| Value::Str(Rc::from(o.state.as_str()))),
@@ -1003,8 +1022,9 @@ impl Vm {
             *slot = value;
             return;
         }
-        let Some(this) = frame.this else { return };
-        let object = &mut self.objects[this.0];
+        let Some(object) = frame.this.and_then(|this| self.objects.get_mut(this.0)) else {
+            return;
+        };
         if name == "::state" {
             object.state = value.to_string();
         } else {
@@ -1017,14 +1037,14 @@ impl Vm {
         frame
             .types
             .get(name)
-            .or_else(|| frame.this.and_then(|o| self.objects[o.0].types.get(name)))
+            .or_else(|| frame.this.and_then(|o| self.object(o)?.types.get(name)))
             .cloned()
             .unwrap_or_default()
     }
 
     /// Whether `obj` is a `script` (or extends it).
     fn is_a(&mut self, obj: ObjId, script: &str) -> bool {
-        let own = self.objects[obj.0].script.clone();
+        let (own, _) = self.script_and_state(obj);
         let target = key(script);
         self.chain(&own).iter().any(|s| key(&s.name) == target)
     }
@@ -1040,6 +1060,11 @@ fn constant(operand: &Operand) -> Value {
     }
 }
 
+/// The operand `i` of an instruction; `None` in a file with too few of them.
+fn operand(args: &[Operand], i: usize) -> &Operand {
+    args.get(i).unwrap_or(&Operand::None)
+}
+
 fn operand_name(operand: &Operand) -> String {
     match operand {
         Operand::Name(n) => n.clone(),
@@ -1049,10 +1074,10 @@ fn operand_name(operand: &Operand) -> String {
 
 fn jump(pc: usize, offset: &Operand) -> usize {
     let offset = match offset {
-        Operand::Int(i) => *i as isize,
+        Operand::Int(i) => i64::from(*i),
         _ => 1,
     };
-    (pc as isize + offset).max(0) as usize
+    to_usize(to_i64(pc).saturating_add(offset).max(0))
 }
 
 /// Converts `value` to the type `ty`, like `as` and implicit conversions.
