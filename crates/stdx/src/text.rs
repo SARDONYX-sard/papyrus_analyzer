@@ -27,6 +27,31 @@ pub fn offset_in(text: &str, part: &str) -> usize {
     part.as_ptr().addr().saturating_sub(text.as_ptr().addr())
 }
 
+/// Whether `text` contains `needle`, ignoring ASCII case, without a lowercase copy.
+pub fn contains_ignore_case(text: &str, needle: &str) -> bool {
+    /// As many bytes as compilers compare at once.
+    const CHUNK: usize = 32;
+    let (text, needle) = (text.as_bytes(), needle.as_bytes());
+    let (Some(first), Some((last, before_last))) = (needle.first(), needle.split_last()) else {
+        return true;
+    };
+    let Some(ends) = text.get(before_last.len()..) else { return false };
+    let candidate = |(start, end): (&u8, &u8)| {
+        // `&`, not `&&`: no branch, for the comparison of whole chunks.
+        start.eq_ignore_ascii_case(first) & end.eq_ignore_ascii_case(last)
+    };
+    text.chunks(CHUNK).zip(ends.chunks(CHUNK)).enumerate().any(|(i, (starts, ends))| {
+        // First whether the chunk has a candidate at all: most have none.
+        starts.iter().zip(ends).fold(false, |found, pair| found | candidate(pair))
+            && starts.iter().zip(ends).enumerate().any(|(j, pair)| {
+                let at = i.saturating_mul(CHUNK).saturating_add(j);
+                candidate(pair)
+                    && (text.get(at..).and_then(|t| t.get(..needle.len())))
+                        .is_some_and(|t| t.eq_ignore_ascii_case(needle))
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +64,20 @@ mod tests {
         assert_eq!((next_line(text, 0), next_line(text, 9)), (3, 10));
         assert_eq!((indent("  cd"), indent("ef"), indent("   ")), ("  ", "", "   "));
         assert_eq!(offset_in(text, &text[5..7]), 5);
+    }
+
+    #[test]
+    fn contains() {
+        // On both sides of the limits of the chunks.
+        for before in 0..70 {
+            let text = format!("{}Actor{}", "a".repeat(before), "r".repeat(before % 3));
+            assert!(contains_ignore_case(&text, "aCTOR"), "{before}");
+            assert!(!contains_ignore_case(&text, "actors"), "{before}");
+        }
+        assert!(contains_ignore_case("", ""));
+        assert!(contains_ignore_case("abc", ""));
+        assert!(contains_ignore_case("aXc", "x"));
+        assert!(!contains_ignore_case("ab", "abc"));
+        assert!(contains_ignore_case("日本Actor", "actor"));
     }
 }

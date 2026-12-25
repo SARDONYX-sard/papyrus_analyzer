@@ -996,8 +996,7 @@ impl Server {
                 started: Instant::now(),
             });
         }
-        let needles: Vec<String> =
-            names.unwrap_or_default().iter().map(|n| n.to_ascii_lowercase()).collect();
+        let needles = names.unwrap_or_default();
         let ws = self.ws.clone();
         let semantic = self.config.semantic_diagnostics;
         let lints = self.lint_configs();
@@ -1023,8 +1022,7 @@ impl Server {
                         let path = ws.file(file).path.clone();
                         let mentions = needles.is_empty()
                             || ws.text(file).is_some_and(|text| {
-                                let lower = text.to_ascii_lowercase();
-                                needles.iter().any(|n| lower.contains(n.as_str()))
+                                needles.iter().any(|n| stdx::text::contains_ignore_case(&text, n))
                             });
                         let diagnostics = if mentions {
                             guarded(&path, || {

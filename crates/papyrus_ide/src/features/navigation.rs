@@ -250,7 +250,7 @@ pub(crate) fn find_references(
                             declaring.is_none_or(|script| extends_or_is(ws, f, script));
                         let Some(src) = FileSource::load_if(ws, f, |text| {
                             if plain_name_resolves {
-                                contains_ignore_ascii_case(text, needle)
+                                stdx::text::contains_ignore_case(text, needle)
                             } else {
                                 has_qualified_name(text, needle)
                             }
@@ -428,17 +428,6 @@ fn is_assign_target(name_ref: SyntaxNode<'_>) -> bool {
             .and_then(|a| a.target())
             .is_some_and(|e| e.syntax() == t)
     })
-}
-
-fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 impl FileSource {
