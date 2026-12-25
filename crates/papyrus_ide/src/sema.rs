@@ -297,6 +297,36 @@ pub struct Sema<'a> {
 /// Upper bound on `extends` chains, protecting against cycles.
 const MAX_CHAIN: usize = 64;
 
+/// The scripts of a chain walked so far. Chains are looked up for almost every name:
+/// the first scripts, all of them in most chains, need no allocation.
+#[derive(Default)]
+struct Walked {
+    first: [Option<Name>; 8],
+    more: Vec<Name>,
+}
+
+impl Walked {
+    /// Adds `name`; `false` if it is there already, or if the chain is too long.
+    fn insert(&mut self, name: Name) -> bool {
+        for slot in &mut self.first {
+            match slot {
+                Some(walked) if *walked == name => return false,
+                Some(_) => {}
+                None => {
+                    *slot = Some(name);
+                    return true;
+                }
+            }
+        }
+        let is_new = !self.more.contains(&name)
+            && self.first.len().saturating_add(self.more.len()) < MAX_CHAIN;
+        if is_new {
+            self.more.push(name);
+        }
+        is_new
+    }
+}
+
 impl<'a> Sema<'a> {
     /// The member at `index` of `file`.
     pub fn member(&self, file: FileId, index: u32) -> &'a Member {
@@ -313,13 +343,9 @@ impl<'a> Sema<'a> {
         let ws = self.ws;
         let mut next = Some(script);
         let mut near = self.file;
-        let mut seen = Vec::new();
+        let mut walked = Walked::default();
         std::iter::from_fn(move || {
-            let name = next.take()?;
-            if seen.contains(&name) || seen.len() >= MAX_CHAIN {
-                return None;
-            }
-            seen.push(name);
+            let name = next.take().filter(|&name| walked.insert(name))?;
             let file = ws.script_near(name, near)?;
             near = file;
             let index: &'a ScriptIndex = &ws.file(file).index;
