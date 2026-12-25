@@ -34,9 +34,9 @@
 //! assert_eq!(out.unwrap(), "ScriptName Foo\nFunction F()\n    x = 1\nEndFunction\n");
 //! ```
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
-use papyrus_parser::{SyntaxKind, SyntaxToken, TextRange};
+use papyrus_parser::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 use stdx::num::to_usize;
 
 /// How lines are indented.
@@ -72,12 +72,7 @@ impl Case {
     /// The spelling of a name `written` in a script, defined as `defined`:
     /// `Canonical` is the definition, which `PascalCase` and `camelCase`
     /// start from too.
-    pub fn name_spelling<'a>(
-        self,
-        defined: &'a str,
-        written: &'a str,
-    ) -> std::borrow::Cow<'a, str> {
-        use std::borrow::Cow;
+    pub fn name_spelling<'a>(self, defined: &'a str, written: &'a str) -> Cow<'a, str> {
         let first = |upper: bool| {
             let mut out = defined.to_owned();
             if let Some(c) = out.get_mut(..1) {
@@ -171,8 +166,7 @@ impl Default for FormatOptions {
 
 impl FormatOptions {
     /// The spelling of a keyword token.
-    fn keyword_spelling<'t>(&self, kind: SyntaxKind, text: &'t str) -> std::borrow::Cow<'t, str> {
-        use std::borrow::Cow;
+    fn keyword_spelling<'t>(&self, kind: SyntaxKind, text: &'t str) -> Cow<'t, str> {
         if let Some(spelling) = self.keyword_overrides.get(&text.to_ascii_lowercase())
             && spelling.eq_ignore_ascii_case(text)
         {
@@ -312,7 +306,7 @@ pub fn format(text: &str, options: &FormatOptions) -> Result<String, FormatError
     if !options.final_newline && out.ends_with(newline) {
         out.truncate(out.len().saturating_sub(newline.len()));
     }
-    verify(text, &out)?;
+    verify(text, root, &out)?;
     Ok(out)
 }
 
@@ -763,56 +757,66 @@ pub fn pascal_keyword(kind: SyntaxKind) -> Option<&'static str> {
 }
 
 /// Checks that `formatted` parses and has the same significant tokens and
-/// comments as `original` (keywords and names compared ignoring case).
-fn verify(original: &str, formatted: &str) -> Result<(), FormatError> {
+/// comments as `original` (keywords and names compared ignoring case), whose tree
+/// is `root`.
+fn verify(original: &str, root: SyntaxNode<'_>, formatted: &str) -> Result<(), FormatError> {
     let after = papyrus_parser::parse(formatted);
     if let Some(e) = after.errors().first() {
         return Err(FormatError::Unsafe(format!("syntax error {}", e.message())));
     }
-    let tokens = |text: &str| -> Vec<(SyntaxKind, String)> {
-        papyrus_lexer::Lexer::new(text)
-            .map(|t| (SyntaxKind::from_token(t.kind), t))
-            .filter(|(k, _)| {
-                !matches!(
-                    k,
-                    SyntaxKind::WHITESPACE | SyntaxKind::NEWLINE | SyntaxKind::LINE_CONTINUATION
-                )
-            })
-            .flat_map(|(k, t)| {
-                let attr = (k == SyntaxKind::LINE_COMMENT)
-                    .then(|| papyrus_parser::attrs::normalize(t.text))
-                    .flatten();
-                match attr {
-                    // An attribute: one entry per argument, as long ones are
-                    // split over several lines.
-                    Some(attr) => match attribute_parts(&attr) {
-                        Some((prefix, args, rest)) => args
-                            .iter()
-                            .map(|a| format!("{prefix}{a})]"))
-                            .chain((!rest.is_empty()).then(|| rest.to_owned()))
-                            .map(|s| (k, s))
-                            .collect(),
-                        None => vec![(k, attr)],
-                    },
-                    None if k.is_keyword() || k == SyntaxKind::IDENT => {
-                        vec![(k, t.text.to_ascii_lowercase())]
-                    }
-                    None => vec![(k, t.text.to_owned())],
-                }
-            })
-            .collect()
+    let same = |(k, a): &(SyntaxKind, Cow<'_, str>), (l, b): &(SyntaxKind, Cow<'_, str>)| {
+        k == l
+            && if k.is_keyword() || *k == SyntaxKind::IDENT {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
     };
-    let (a, b) = (tokens(original), tokens(formatted));
-    if a != b {
-        let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
-        return Err(FormatError::Unsafe(format!("token {at} changed")));
+    let (mut a, mut b) = (significant_tokens(original), significant_tokens(formatted));
+    let mut at = 0_usize;
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (Some(a), Some(b)) if same(&a, &b) => at = at.saturating_add(1),
+            _ => return Err(FormatError::Unsafe(format!("token {at} changed"))),
+        }
     }
     // Statements must stay on their lines: compare the line structure too.
-    let count = |text: &str| papyrus_parser::parse(text).syntax_node().descendants().count();
-    if count(original) != count(formatted) {
+    if root.descendants().count() != after.syntax_node().descendants().count() {
         return Err(FormatError::Unsafe("the syntax tree changed".to_owned()));
     }
     Ok(())
+}
+
+/// The tokens the format must keep: all but the white space and the line breaks.
+fn significant_tokens(text: &str) -> impl Iterator<Item = (SyntaxKind, Cow<'_, str>)> {
+    papyrus_lexer::Lexer::new(text)
+        .map(|t| (SyntaxKind::from_token(t.kind), t.text))
+        .filter(|(k, _)| {
+            !matches!(
+                k,
+                SyntaxKind::WHITESPACE | SyntaxKind::NEWLINE | SyntaxKind::LINE_CONTINUATION
+            )
+        })
+        .flat_map(|(k, text)| {
+            let attr = (k == SyntaxKind::LINE_COMMENT)
+                .then(|| papyrus_parser::attrs::normalize(text))
+                .flatten();
+            let mut parts = Vec::new();
+            let whole = match attr {
+                None => Some(Cow::Borrowed(text)),
+                Some(attr) => match attribute_parts(&attr) {
+                    // An attribute: one entry per argument, as long ones are
+                    // split over several lines.
+                    Some((prefix, args, rest)) => {
+                        parts.extend(args.iter().map(|a| Cow::Owned(format!("{prefix}{a})]"))));
+                        (!rest.is_empty()).then(|| Cow::Owned(rest.to_owned()))
+                    }
+                    None => Some(Cow::Owned(attr)),
+                },
+            };
+            parts.into_iter().chain(whole).map(move |text| (k, text))
+        })
 }
 
 #[cfg(test)]
