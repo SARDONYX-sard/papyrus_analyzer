@@ -164,11 +164,8 @@ pub fn callables(sema: &Sema<'_>, callback: &ModEventRef<'_>) -> Vec<CallbackDec
         .flat_map(|(i, (file, _))| of(file, u8::from(i > 0)))
         .collect();
     if callback.on_self {
-        for (name, file) in sema.ws.all_scripts_from(sema.file) {
-            if name != script && sema.chain(name).any(|(_, i)| i.name == Some(script)) {
-                out.extend(of(file, 2));
-            }
-        }
+        let below = sema.extending(script, |index| index.name != Some(script));
+        out.extend(below.flat_map(|(file, _)| of(file, 2)));
     }
     out
 }
@@ -184,20 +181,12 @@ fn callback_decl(sema: &Sema<'_>, callback: &ModEventRef<'_>) -> Option<Callback
     if own.is_some() || !callback.on_self {
         return own;
     }
-    sema.ws
-        .files_from(sema.file)
-        .filter(|(file, data)| {
-            data.index.mentions(name)
-                && data.index.name.is_some_and(|other| {
-                    other != script
-                        && sema.ws.script(other) == Some(*file)
-                        && sema.chain(other).any(|(_, i)| i.name == Some(script))
-                })
-        })
-        .find_map(|(file, data)| {
-            let i = data.index.find(name, |m| m.is_callable())?;
+    sema.extending(script, |index| index.name != Some(script) && index.mentions(name)).find_map(
+        |(file, index)| {
+            let i = index.find(name, |m| m.is_callable())?;
             Some(CallbackDecl { name, file, index: to_u32(i), distance: 2 })
-        })
+        },
+    )
 }
 
 /// Whether the callback `callback` names a declaration that can be looked up.

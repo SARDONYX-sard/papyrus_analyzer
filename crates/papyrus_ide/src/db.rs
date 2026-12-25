@@ -535,6 +535,29 @@ impl Workspace {
         out
     }
 
+    /// The files of `script` and of every script that may extend it, directly or
+    /// not, in the order of [`Workspace::files`].
+    ///
+    /// Which file declares a parent depends on the file asking
+    /// ([`Workspace::script_near`]): here any file declaring it counts, for the
+    /// caller to follow the `extends` chains of these few only.
+    pub fn maybe_extending(&self, script: Name) -> Vec<FileId> {
+        let mut out = Vec::new();
+        let mut names = vec![script];
+        let mut seen: FxHashSet<Symbol> = FxHashSet::from_iter([script.key()]);
+        while let Some(name) = names.pop() {
+            out.extend(self.script(name));
+            let children = self.by_parent.get(&name.key()).into_iter().flatten();
+            names.extend(
+                children
+                    .filter_map(|&id| self.file(id).index.name)
+                    .filter(|child| seen.insert(child.key())),
+            );
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// The file declaring script `name`.
     ///
     /// When several files declare the same script, open files win, then files

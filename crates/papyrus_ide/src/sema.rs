@@ -21,7 +21,7 @@ use papyrus_parser::{
 use stdx::num::to_u32;
 
 use crate::{
-    FileId, Workspace,
+    FileId, Origin, Workspace,
     index::{BaseType, Member, MemberKind, ScriptIndex, TypeRef},
 };
 
@@ -351,6 +351,26 @@ impl<'a> Sema<'a> {
             let index: &'a ScriptIndex = &ws.file(file).index;
             next = index.extends;
             Some((file, index))
+        })
+    }
+
+    /// The scripts whose chain has `script`, itself included, of those this file
+    /// may know and `keep` accepts. `keep` is asked first: following the chains
+    /// takes longer.
+    pub(crate) fn extending(
+        &self,
+        script: Name,
+        keep: impl Fn(&ScriptIndex) -> bool,
+    ) -> impl Iterator<Item = (FileId, &'a ScriptIndex)> {
+        let ws = self.ws;
+        let all = ws.file(self.file).origin == Origin::Outside;
+        ws.maybe_extending(script).into_iter().filter_map(move |file| {
+            let data = ws.file(file);
+            let index: &'a ScriptIndex = &data.index;
+            let extends = (all || data.origin != Origin::Outside)
+                && keep(index)
+                && self.chain(index.name?).any(|(_, i)| i.name == Some(script));
+            extends.then_some((file, index))
         })
     }
 

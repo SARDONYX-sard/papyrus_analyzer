@@ -1677,6 +1677,11 @@ fn extending_scripts_follow_the_changes() {
     // The second file declaring `B` extends something else: it is no parent of `C`.
     let copy = set(&mut ws, "C:/old/B.psc", "ScriptName B extends Other\n");
     assert_eq!(extending(&ws, "Other"), [copy]);
+    // It is one for the files near it.
+    let maybe = |ws: &Workspace, name: &str| ws.maybe_extending(Name::new(name));
+    assert_eq!(maybe(&ws, "Other"), [c, b]);
+    assert_eq!(maybe(&ws, "A"), [c, b, a]);
+    assert_eq!(maybe(&ws, "C"), [c]);
 
     // An edit, seen by this copy only, and undone.
     let original = ws.clone();
