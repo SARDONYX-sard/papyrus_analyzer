@@ -211,3 +211,71 @@ fn unknown_names_are_errors_without_the_game_scripts() {
     let add = "Int Function Add(Int a, Int b)\n    Return a + b\nEndFunction\n";
     assert_eq!(errors_alone(&format!("ScriptName T\n{twice}{add}")), [""; 0]);
 }
+
+/// Imports from memory, counting what is asked.
+struct Game(std::cell::RefCell<Vec<String>>);
+
+impl crate::ScriptSource for Game {
+    fn names(&self) -> Vec<String> {
+        ["Form", "ObjectReference", "Unused", "Broken"].map(str::to_owned).to_vec()
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        self.0.borrow_mut().push(name.to_owned());
+        let text = match name {
+            "Form" => "ScriptName Form\nInt Function GetFormID() Native\n",
+            "ObjectReference" => "ScriptName ObjectReference extends Form\n",
+            _ => return None,
+        };
+        Some(text.to_owned())
+    }
+}
+
+#[test]
+fn request_from_memory() {
+    let game = Game(Default::default());
+    let request = |scripts| crate::CompileRequest {
+        scripts,
+        imports: vec![crate::Import::Scripts(&game)],
+        flags: None,
+        options: CompileOptions {
+            header: crate::PexHeader::reproducible(),
+            ..CompileOptions::default()
+        },
+    };
+    let a = "ScriptName A extends ObjectReference\nInt Function F(B other)\n    \
+             Return GetFormID() + other.G()\nEndFunction\n";
+    let b = "ScriptName B\nInt Function G()\n    Return 1\nEndFunction\n";
+    let bad = "ScriptName Bad\nInt Function G()\n    Return Missing()\nEndFunction\n";
+    let mut results = request(vec![
+        crate::SourceFile::new("src/A.psc", a),
+        crate::SourceFile::new("src/Bad.psc", bad),
+        crate::SourceFile::new("src/B.psc", b),
+    ])
+    .compile()
+    .into_iter();
+
+    // In the order of the scripts, a failure not stopping the others.
+    let first = results.next().unwrap().unwrap();
+    assert_eq!(first.name, "A");
+    assert_eq!(first.pex.src_file_name.decode(), "A.psc");
+    assert_eq!(first.pex.user_name.decode(), "");
+    let errors = results.next().unwrap().unwrap_err();
+    assert_eq!(errors.path, PathBuf::from("src/Bad.psc"));
+    assert_eq!((errors.errors[0].line, errors.errors[0].column), (3, 12), "{errors}");
+    assert!(errors.to_string().starts_with("src/Bad.psc(3,12): "), "{errors}");
+    assert_eq!(results.next().unwrap().unwrap().name, "B");
+    assert!(results.next().is_none());
+
+    // Only what the scripts need, once.
+    let mut asked = game.0.borrow().clone();
+    asked.sort();
+    assert_eq!(asked, ["Form", "ObjectReference"]);
+
+    // A script that cannot be read is unknown.
+    let c = crate::SourceFile::new(
+        "C.psc",
+        "ScriptName C\nBroken Property P Auto\nInt Function F()\n    Return P.X()\nEndFunction\n",
+    );
+    assert!(request(vec![c]).compile().remove(0).is_err());
+}

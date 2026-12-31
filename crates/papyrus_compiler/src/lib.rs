@@ -1,8 +1,9 @@
 //! Compiler of Papyrus scripts (Skyrim) to `.pex` files.
 //!
-//! The public API is small: [`compile`] a script of a workspace that
-//! [`loader`] filled, or run the command line of `PapyrusCompiler.exe`
-//! ([`cli`]). Inside, a script goes through:
+//! The public API is small: [`CompileRequest`] compiles scripts from memory to
+//! memory, [`compile`] a script of a workspace that [`loader`] filled, and
+//! [`cli`] is the command line of `PapyrusCompiler.exe`. Inside, a script goes
+//! through:
 //!
 //! 1. the front end of the language server ([`papyrus_ide`]): parsed,
 //!    checked ([`papyrus_ide::diagnostics`]), lowered to HIR and type
@@ -16,6 +17,7 @@
 //! ```text
 //! src/
 //!   lib.rs        compile(): the steps above, for one script
+//!   request.rs    CompileRequest: scripts from memory to memory
 //!   loader.rs     the scripts a compilation needs, in a workspace
 //!   codegen/      a function body to instructions
 //!   assemble/     a script to a .pex file
@@ -28,10 +30,15 @@ pub mod cli;
 mod codegen;
 pub mod loader;
 mod log;
+mod request;
 
 use papyrus_ide::{Diagnostic, FileId, Severity, Workspace, sema::FileSource};
 use papyrus_pex::PexFile;
 use stdx::num::to_i64;
+
+pub use request::{
+    CompileRequest, CompiledScript, Import, ScriptError, ScriptErrors, ScriptSource, SourceFile,
+};
 
 /// Options of [`compile`].
 #[derive(Clone, Debug)]
@@ -65,6 +72,19 @@ pub struct PexHeader {
     /// The modification time of the source in the debug info, in seconds
     /// since 1970; default: the one of the file.
     pub source_time: Option<i64>,
+}
+
+impl PexHeader {
+    /// No names and no times: the same sources make the same files, and nothing
+    /// tells who compiled them.
+    pub fn reproducible() -> PexHeader {
+        PexHeader {
+            user: Some(String::new()),
+            computer: Some(String::new()),
+            time: Some(0),
+            source_time: Some(0),
+        }
+    }
 }
 
 /// Why a script did not compile.

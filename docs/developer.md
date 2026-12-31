@@ -24,7 +24,7 @@ flowchart LR
 | `papyrus_ide`                      | workspace, name resolution, types, IDE features, assists |
 | `papyrus_lint`                     | lints and their fixes                                    |
 | `papyrus_fmt`                      | formatter                                                |
-| `papyrus_compiler`                 | compiler and its CLI                                     |
+| `papyrus_compiler`                 | compiler (`CompileRequest`: from memory to memory), CLI  |
 | `papyrus_pex`                      | `.pex` model, reader, writer, disassembler, `pexdiff`    |
 | `papyrus_decompiler`               | decompiler                                               |
 | `papyrus_project`                  | `papyrus.toml`                                           |

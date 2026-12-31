@@ -33,6 +33,29 @@ use stdx::num::to_u16;
 
 use crate::log;
 
+/// Where imported scripts are.
+#[derive(Clone)]
+pub enum Import<'a> {
+    /// The `.psc` files below a directory. They are listed once per process.
+    Dir(PathBuf),
+    /// Scripts that need not be on disk.
+    Scripts(&'a dyn ScriptSource),
+}
+
+/// Imported scripts made on demand: decompiled from an archive of the game,
+/// downloaded... Thousands of names cost little, as [`ScriptSource::text`] is
+/// only asked for the scripts a compilation needs.
+pub trait ScriptSource {
+    /// The names of the scripts, without `.psc`. Of names that only differ by
+    /// case, the first counts.
+    fn names(&self) -> Vec<String>;
+
+    /// The source of the script `name`, spelled as in [`ScriptSource::names`],
+    /// asked at most once per compilation; `None`: it cannot be read, and is
+    /// then an unknown script.
+    fn text(&self, name: &str) -> Option<String>;
+}
+
 /// Adds `targets` and the scripts of `imports` they need to `ws`.
 pub fn load(ws: &mut Workspace, targets: &[PathBuf], imports: &[PathBuf]) {
     // Read and parsed on all cores.
@@ -44,14 +67,23 @@ pub fn load(ws: &mut Workspace, targets: &[PathBuf], imports: &[PathBuf]) {
             Some((path.clone(), doc, index))
         })
         .collect();
-    load_docs(ws, docs, imports);
+    load_docs(ws, docs, &dirs(imports));
 }
 
 /// Like [`load`], with the text of the targets, which need not be on disk: the
 /// examples of doc tests.
 pub fn load_texts(ws: &mut Workspace, targets: &[(PathBuf, String)], imports: &[PathBuf]) {
+    load_from(ws, targets, &dirs(imports));
+}
+
+fn dirs(imports: &[PathBuf]) -> Vec<Import<'static>> {
+    imports.iter().cloned().map(Import::Dir).collect()
+}
+
+/// Like [`load_texts`], with imports of any kind.
+pub(crate) fn load_from(ws: &mut Workspace, targets: &[(PathBuf, String)], imports: &[Import<'_>]) {
     let docs = targets
-        .iter()
+        .par_iter()
         .map(|(path, text)| {
             let (doc, index) = DiskDoc::new(Arc::from(text.as_str()), None);
             (path.clone(), doc, index)
@@ -65,21 +97,36 @@ pub fn load_texts(ws: &mut Workspace, targets: &[(PathBuf, String)], imports: &[
 fn load_docs(
     ws: &mut Workspace,
     targets: Vec<(PathBuf, DiskDoc, ScriptIndex)>,
-    imports: &[PathBuf],
+    imports: &[Import<'_>],
 ) {
     let start = std::time::Instant::now();
     // Script name (its file name, which `Name` compares ignoring case) to
     // file, the first import directory winning.
-    let mut files: FxHashMap<Name, (PathBuf, Origin)> = FxHashMap::default();
-    for (i, dir) in imports.iter().enumerate() {
+    let mut files: FxHashMap<Name, Imported<'_>> = FxHashMap::default();
+    for (i, import) in imports.iter().enumerate() {
         let origin = Origin::Import(to_u16(i));
-        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
-        for path in scripts_of(&dir) {
-            let Some(stem) = path.file_stem() else { continue };
-            files.entry(Name::new(&stem.to_string_lossy())).or_insert((path, origin));
+        match import {
+            Import::Dir(dir) => {
+                let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+                for path in scripts_of(&dir) {
+                    let Some(stem) = path.file_stem() else { continue };
+                    let name = Name::new(&stem.to_string_lossy());
+                    files.entry(name).or_insert(Imported { path, origin, source: None });
+                }
+            }
+            Import::Scripts(source) => {
+                for name in source.names() {
+                    files.entry(Name::new(&name)).or_insert_with(|| Imported {
+                        // Not a path of the disk, but one per script.
+                        path: PathBuf::from(format!("<import {i}>/{name}.psc")),
+                        origin,
+                        source: Some((*source, name)),
+                    });
+                }
+            }
         }
     }
-    log::info!("{} scripts in the import directories", files.len());
+    log::info!("{} scripts in the imports", files.len());
 
     let mut loaded: FxHashSet<Name> = FxHashSet::default();
     let mut queue: Vec<Name> = Vec::new();
@@ -95,8 +142,12 @@ fn load_docs(
         if !loaded.insert(name) {
             continue;
         }
-        let Some((path, origin)) = files.get(&name) else { continue };
-        let Some(text) = papyrus_ide::read_file(path) else { continue };
+        let Some(Imported { path, origin, source }) = files.get(&name) else { continue };
+        let text = match source {
+            Some((source, name)) => source.text(name),
+            None => papyrus_ide::read_file(path),
+        };
+        let Some(text) = text else { continue };
         let index = papyrus_ide::index_text(&text);
         declared_names(&index, &mut queue);
         ws.set_disk_index(path.clone(), index, *origin);
@@ -105,7 +156,7 @@ fn load_docs(
 
     // The rest by name only; not the ones a previous load parsed.
     let mut stubs = 0_usize;
-    for (&name, (path, origin)) in &files {
+    for (&name, Imported { path, origin, .. }) in &files {
         if loaded.contains(&name) || ws.file_id(path).is_some() {
             continue;
         }
@@ -114,6 +165,14 @@ fn load_docs(
         stubs = stubs.saturating_add(1);
     }
     log::info!("parsed {parsed} scripts, {stubs} by name only, in {:?}", start.elapsed());
+}
+
+/// An imported script, not read yet.
+struct Imported<'a> {
+    path: PathBuf,
+    origin: Origin,
+    /// What has it, with its name there; `None`: the file `path`.
+    source: Option<(&'a dyn ScriptSource, String)>,
 }
 
 /// Every name the source mentions that could be a script.

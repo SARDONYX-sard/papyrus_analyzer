@@ -5,6 +5,9 @@ use std::path::Path;
 
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet};
 use papyrus_ide::{Diagnostic, Severity, Workspace};
+
+use crate::{ScriptError, ScriptErrors};
+
 /// A diagnostic with its source lines, and the related places (another
 /// definition, the declaration of a script...) as context annotations.
 pub(super) fn render(
@@ -51,9 +54,6 @@ pub(super) fn render(
 }
 /// `file(line,col): message`, one-based, as `PapyrusCompiler.exe` prints.
 pub(super) fn render_official(path: &Path, text: &str, d: &Diagnostic) -> String {
-    let start = usize::from(d.range.start()).min(text.len());
-    let before = &text[..text.floor_char_boundary(start)];
-    let line = before.matches('\n').count().saturating_add(1);
-    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()).saturating_add(1);
-    format!("{}({line},{col}): {}", path.display(), d.message)
+    let errors = vec![ScriptError::new(text, d)];
+    ScriptErrors { path: path.to_path_buf(), errors }.to_string()
 }
